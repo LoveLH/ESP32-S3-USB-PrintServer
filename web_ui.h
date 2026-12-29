@@ -38,6 +38,7 @@ private:
   // 路由
   void _handleRoot();
   void _handleStatus();
+  void _handleQueueCancel();
   void _handleAuthState();
   void _handleLogin();
   void _handleLogout();

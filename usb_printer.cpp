@@ -143,6 +143,17 @@ void UsbPrinter::task() {
   } else {
     _clearBulkHalt();
     _resumeInStream();
+    // Do not free pending SDK transfers. Recover only when its ownership converged.
+    if (_needsRecovery.load() && !_inStreamSuspended) {
+      if (!_recoverySeen) {
+        _recoverySeen=true; _recoveryAttempts.store(0); _nextRecoveryMs=millis()+1000;
+      }
+      if (_recoveryAttempts.load()<2 && (long)(millis()-_nextRecoveryMs)>=0) {
+        _recoveryAttempts.fetch_add(1);
+        _nextRecoveryMs=millis()+5000;
+        if (_recoverLocked()) { _needsRecovery.store(false); _recoverySeen=false; }
+      }
+    } else if (!_needsRecovery.load()) _recoverySeen=false;
     markStageQ("ev-poll", __LINE__);
     _pollStatusIfNeeded();
     // 控制通道曾超时但已收到迟到完成回调。若打印机名仍为空，
@@ -166,7 +177,12 @@ void UsbPrinter::task() {
         !_bulkClearEp && _inStreamDisabled && _inRetryAtMs != 0 &&
         (long)(millis() - _inRetryAtMs) >= 0 && _inXfer == nullptr) {
       _inRetryAtMs = millis() + IN_STREAM_RETRY_MS;
-      if (_deviceHandle && _epIn &&
+      if (_inBackpressured) {
+        size_t freeRx=(USB_RX_BUFFER_SIZE + _rxTail - _rxHead - 1)%USB_RX_BUFFER_SIZE;
+        if(freeRx>=512) {
+          _inBackpressured=false; _inStreamDisabled=false; _startInStream();
+        }
+      } else if (_deviceHandle && _epIn &&
           usb_host_endpoint_halt(_deviceHandle, _epIn) == ESP_OK) {
         _inHalted = true;
         usb_host_endpoint_flush(_deviceHandle, _epIn);
@@ -199,7 +215,9 @@ void UsbPrinter::_handleClientEvent(const usb_host_client_event_msg_t* m) {
       // 执行 _openDevice()（其内部又会调用 usb_host_client_handle_events 等待传输
       // 完成），会造成重入，破坏 USB 主机内部状态，导致后续 ISR/任务访问坏数据而
       // panic 重启。所以必须回到任务主循环上下文再操作。
-      if (_state == PRINTER_DISCONNECTED && _deviceHandle == nullptr && !_closing && !_openPending) {
+      if (_state == PRINTER_DISCONNECTED && !_openPending) {
+        // Replug can arrive while the old handle is still awaiting completion.
+        // Retain the new address; task() gives teardown precedence over opening.
         _openPendingAddr = m->new_dev.address;
         _openPending = true;
       }
@@ -303,6 +321,7 @@ bool UsbPrinter::_openDevice(uint8_t devAddr) {
   _startInStream();           // 开启 IN 回读（没有 IN 端点的单向机自动跳过）
   markStage("in-ok", __LINE__);
 
+  _needsRecovery.store(false); _recoverySeen=false; _recoveryAttempts.store(0);
   _state = PRINTER_READY;
   markStage("ready", __LINE__);
   Serial.printf("[USB] 打印机就绪: %s %s\n", _pi.mfg.c_str(), _pi.mdl.c_str());
@@ -541,6 +560,7 @@ void UsbPrinter::_closeDevice() {
   _inHalted = false;
   _bulkClearEp = 0;
   _inStreamDisabled = false;
+  _inBackpressured=false;
   _inRetryAtMs = 0;
   _portStatusValid = false;
   _epOut = _epIn = 0;
@@ -863,6 +883,7 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
   if (_deviceHandle == nullptr || _epOut == 0 || _state == PRINTER_DISCONNECTED) return -1;
   if (_usbLock == nullptr) return -1;
   if (length == 0) return 0;
+  if (_needsRecovery.load()) return -6;
 
   // 打印机"叫不应"的冷却保护期：立刻失败返回，绝不再傻等 30 秒把 loop() 堵死。
   // 否则 Windows 后台不停重试失败作业，会让网页 / API / OTA 全部长时间无响应。
@@ -883,7 +904,7 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
     return -2;
   }
 
-  if (!_deviceHandle || !_epOut || _closing || _closePending || _bulkXfer || _inStreamSuspended) {
+  if (!_deviceHandle || !_epOut || _closing || _closePending || _bulkXfer || _inStreamSuspended || _needsRecovery.load()) {
     xSemaphoreGive(_usbLock);
     return -1;
   }
@@ -904,29 +925,8 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
     int    st   = 0;
     bool   ok   = _writeChunk(data + total, chunk, sent, st, timeoutMs);
 
-    // 写不动先别急着判死：很可能是打印机被上一个半截作业卡住了。
-    // 达到阈值就先自愈一次，然后**原地重试**这一块 —— 救回来的话本次作业还能继续，
-    // 用户完全无感（否则只能人工断电，这也是本版本要解决的核心痛点）。
-    //
-    // 注意：下面一旦判定失败就 break 退出本次作业，所以阈值太高会导致
-    // "一份作业里根本凑不满次数、第一次失败的作业必然被牺牲"。
-    // USB_RECOVER_AFTER 必须保持 1：一写不动就立刻自愈并重试。
-    if (!ok) {
-      _recoverTrigger++;
-#if USB_RECOVER_ENABLED && USB_RECOVER_RETRY
-      if (_recoverTrigger >= USB_RECOVER_AFTER &&
-          _recoverInJob < USB_RECOVER_MAX_PER_JOB) {
-        _recoverTrigger = 0;
-        _recoverInJob++;
-        // 自愈成功就地重试这一块：救回来本次作业就能接着走，用户完全无感。
-        // （锁已在手，所以调的是无锁版本 _recoverLocked）
-        if (_recoverLocked()) {
-          ok = _writeChunk(data + total, chunk, sent, st, timeoutMs);
-        }
-      }
-#endif
-    }
-
+    // Uncertain USB completion must NOT retry the same chunk: it may already have
+    // reached the printer. Fail the job and let the scheduler recover at the boundary.
     if (!ok) {
       _txErrors++;
       _setLastError(String("USB 传输失败 status=") + String(st) +
@@ -950,10 +950,11 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
     // 注意：必须用请求发出去的 chunk 判断，而非实际回传的 sent。
     // 少数老机把 ZLP 当成错误，已在机型库里登记 Q_NO_ZLP 的会跳过。
     if (wantsZlp() && (chunk % _epOutMps == 0)) {
-      _sendZlp();
+      if (!_sendZlp()) { rc=-4; _txErrors++; break; }
     }
   }
 
+  if (rc!=0 || total!=length) _needsRecovery.store(true);
   if (_state == PRINTER_BUSY) {
     _state = (!_deviceHandle || _closing || _closePending)
                  ? PRINTER_DISCONNECTED : PRINTER_READY;
@@ -978,7 +979,8 @@ bool UsbPrinter::softReset() {
     return false;
   }
   if (xSemaphoreTake(_usbLock, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
-  bool ok = !_inStreamSuspended && _classSoftResetLocked();
+  bool ok = !_inStreamSuspended && _ui.ifaceClass == USB_CLASS_PRINTER && _classSoftResetLocked();
+  if(ok) _needsRecovery.store(false);
   xSemaphoreGive(_usbLock);
   return ok;
 }
@@ -1019,69 +1021,21 @@ bool UsbPrinter::_recoverLocked() {
 #if !USB_RECOVER_ENABLED
   return false;
 #else
-  if (!_deviceHandle || !_epOut || !_ifaceClaimed || _closing || _closePending ||
-      _bulkXfer || _ctrlXfer || _inStreamSuspended) return false;
-  if (!failRecoverAllowed() || !_clearBulkHalt()) return false;
-
-  _recoverCount++;
-  Serial.println("[USB] 打印机连续无响应，尝试自动恢复（免断电）...");
-  markStage("recover", __LINE__);
-
-  // 先停常驻 IN，禁止取消回调在恢复期间续传；尚未完成就交给 task 后续处理。
+  // Only a genuine printer-class SOFT_RESET may establish a new job boundary.
+  // Never inject PJL/PCL/ESC bytes into an unknown or incomplete stream.
+  if (!_deviceHandle || !_ifaceClaimed || _closing || _closePending || _bulkXfer ||
+      _ctrlXfer || _ctrlHung || _inStreamSuspended || !failRecoverAllowed() ||
+      !ctrlAllowed() || _ui.ifaceClass != USB_CLASS_PRINTER || !_clearBulkHalt()) return false;
+  ++_recoverCount;
   _stopInStream();
   if (_inXfer || _closing || _closePending) return false;
-  if (usb_host_endpoint_halt(_deviceHandle, _epOut) != ESP_OK) return false;
-  _bulkClearEp = _epOut;
-  if (usb_host_endpoint_flush(_deviceHandle, _epOut) != ESP_OK || !_clearBulkHalt()) return false;
-
-  // EP0 软复位遵守机型策略和挂起守卫，软件超时不代表取消或永久泄漏。
-  bool clsOk = false;
-  if (!_ctrlHung && ctrlAllowed()) {
-    clsOk = _classSoftResetLocked();
-  }
-  // 后续写入仍持锁，不能等 task 才恢复需要并行接收 ACK 的常驻 IN。
+  bool ok = _classSoftResetLocked();
   _resumeInStream();
-
-  // --- 步骤 3：批量管道能写进去的话，补一套收尾序列 ---
-  // ⚠️ 只对"认裸 ESC 字节"的机型做。Q_NO_ESC_RESET（HP @PJL 流、1390 的
-  //    EJL 1284.4 / Remote Mode）的字节流是自描述/带帧结构的，往里塞 UEL /
-  //    @PJL EOJ / ESC E / ESC @ 只会破坏帧同步，让卡死的机器死得更透。
-  //    这类机型的复位完全靠步骤 2 的 SOFT_RESET。
-  // ⚠️ 纯透传机型（Q_PASSTHROUGH）**连步骤 3 都不做** —— 固件一个字都不许加。
-  //    1390 走 EJL 1284.4，往里灌 PJL/PCL 字节等于往封包流里掺垃圾。
-  static const uint8_t kUel[]     = {0x1B, '%', '-', '1', '2', '3', '4', '5', 'X'};
-  static const uint8_t kPjlEoj[]  = "@PJL EOJ\n";
-  static const uint8_t kPclReset[] = {0x1B, 'E'};   // PCL 打印机复位
-  static const uint8_t kEscAt[]    = {0x1B, '@'};   // ESC/P 打印机初始化
-
-  bool   injectOk = !printerTestFlag(_ui.vid, _ui.pid, Q_NO_ESC_RESET, false)
-                     && !passthrough();
-  size_t sent = 0;
-  int    st   = 0;
-  bool   wrote = false;
-  if (injectOk) {
-    wrote = _writeChunk(kUel, sizeof(kUel), sent, st, USB_RECOVER_MAX_WAIT_MS);
-    if (wrote) {
-      _writeChunk(kPjlEoj, sizeof(kPjlEoj) - 1, sent, st, USB_RECOVER_MAX_WAIT_MS);
-      _writeChunk(kUel,    sizeof(kUel),        sent, st, USB_RECOVER_MAX_WAIT_MS);
-      _writeChunk(kPclReset, sizeof(kPclReset), sent, st, USB_RECOVER_MAX_WAIT_MS);
-      _writeChunk(kEscAt,    sizeof(kEscAt),    sent, st, USB_RECOVER_MAX_WAIT_MS);
-    }
-  } else {
-    Serial.println("[USB] 跳过收尾序列注入：本机型数据流为封包/自描述格式或纯透传模式");
+  if (ok) {
+    _recoverOk++; _consecTimeouts=0; _stallUntilMs=0;
+    _needsRecovery.store(false);
   }
-
-  // 不管成不成，先解除快速失败冷却，让下一次作业/重试能立刻再试
-  _consecTimeouts = 0;
-  _recoverTrigger = 0;
-  _stallUntilMs   = 0;
-
-  bool ok = clsOk || wrote;
-  if (ok) _recoverOk++;
-  const char* tailMsg = injectOk ? (wrote ? "已下发" : "写不进") : "已跳过";
-  Serial.printf("[USB] 自动恢复结束：类软复位=%s 收尾序列=%s（累计 %u 次，救回 %u 次）\n",
-                clsOk ? "OK" : "无应答", tailMsg,
-                (unsigned)_recoverCount, (unsigned)_recoverOk);
+  Serial.printf("[USB] 作业边界恢复：%s\n",ok?"成功":"需要人工处理");
   return ok;
 #endif
 }
@@ -1129,7 +1083,12 @@ void UsbPrinter::_startInStream() {
   size_t sz = _epInMps;
   if (sz < 64) sz = 64;
   if (sz > 512) sz = 512;
-  if (usb_host_transfer_alloc(sz, 0, &_inXfer) != ESP_OK) { _inXfer = nullptr; return; }
+  if(_rxBuf && (USB_RX_BUFFER_SIZE+_rxTail-_rxHead-1)%USB_RX_BUFFER_SIZE < sz) {
+    _inBackpressured=true; _inStreamDisabled=true; _inRetryAtMs=millis()+50; return;
+  }
+  if (usb_host_transfer_alloc(sz, 0, &_inXfer) != ESP_OK) {
+    _inXfer=nullptr; _inStreamDisabled=true; _inRetryAtMs=millis()+IN_STREAM_RETRY_MS; return;
+  }
 
   _inXfer->device_handle    = _deviceHandle;
   _inXfer->bEndpointAddress = _epIn;
@@ -1140,6 +1099,7 @@ void UsbPrinter::_startInStream() {
   if (usb_host_transfer_submit(_inXfer) != ESP_OK) {
     usb_host_transfer_free(_inXfer);
     _inXfer = nullptr;
+    _inStreamDisabled=true; _inRetryAtMs=millis()+IN_STREAM_RETRY_MS;
     return;
   }
   _inBusy = true;
@@ -1159,11 +1119,18 @@ void UsbPrinter::_onInDone(usb_transfer_t* t) {
   if (valid && !stopping && _rxBuf) {
     for (int i = 0; i < n; ++i) {
       int next = (_rxHead + 1) % USB_RX_BUFFER_SIZE;
-      if (next == _rxTail) break;
+      if (next == _rxTail) { _rxDropped.fetch_add(n-i); break; }
       _rxBuf[_rxHead] = t->data_buffer[i];
       _rxHead = next;
     }
     _rxTotal += n;
+  }
+  size_t freeRx = (USB_RX_BUFFER_SIZE + _rxTail - _rxHead - 1) % USB_RX_BUFFER_SIZE;
+  if(valid && !stopping && _rxBuf && freeRx < (size_t)t->num_bytes) {
+    // No more IN submissions until consumer drains ring. Hardware backpressure instead of loss.
+    _inXfer=nullptr; usb_host_transfer_free(t);
+    _inStreamDisabled=true; _inRetryAtMs=millis()+50; _inBackpressured=true;
+    return;
   }
   if (valid && !stopping && _deviceHandle && !_inStreamDisabled && bidirAllowed() &&
       usb_host_transfer_submit(t) == ESP_OK) {
@@ -1181,6 +1148,7 @@ void UsbPrinter::_onInDone(usb_transfer_t* t) {
 
 void UsbPrinter::_stopInStream() {
   _inStopping = true;
+  _inBackpressured=false;
   _inRetryAtMs = 0;
   if (_inXfer && _inBusy && _deviceHandle && _epIn) {
     if (usb_host_endpoint_halt(_deviceHandle, _epIn) == ESP_OK) {
@@ -1258,12 +1226,14 @@ bool UsbPrinter::bidirAllowed() const {
 }
 
 String UsbPrinter::getStallReason() const {
+  if(needsRecovery()) return String("上次作业中断，USB 恢复中或需手动复位/重插；未自动重传");
   if (!isStalled()) return String("");
   return String("打印机无响应，保护中（") +
          String((int)((_stallUntilMs - millis()) / 1000)) + " 秒后重试）";
 }
 
 String UsbPrinter::getStateText() const {
+  if(needsRecovery() && isConnected()) return "待恢复";
   switch (_state) {
     case PRINTER_DISCONNECTED: return "未连接";
     case PRINTER_CONNECTED:    return "已连接(初始化中)";
@@ -1277,6 +1247,7 @@ String UsbPrinter::getStateText() const {
 String UsbPrinter::getStatusText() const {
   if (_state == PRINTER_DISCONNECTED) return "未连接";
   if (_state == PRINTER_CONNECTED)    return "初始化中";
+  if (needsRecovery()) return "上次作业中断，待恢复";
   if (!_portStatusValid)              return "就绪（状态不可读）";
   if (_portStatus & PS_PAPER_EMPTY)   return "缺纸";
   if (!(_portStatus & PS_NOT_ERROR))  return "打印机报错";

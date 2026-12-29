@@ -46,10 +46,11 @@
 
 #include <Arduino.h>
 #include "usb_printer.h"
+#include "print_server.h"
 
 class UsbIpServer {
 public:
-  explicit UsbIpServer(UsbPrinter& printer) : _printer(printer) {}
+  UsbIpServer(UsbPrinter& printer,PrintServer& printSvr) : _printer(printer),_printSvr(printSvr) {}
 
   bool begin(uint16_t port = 3240);
   void task();                     // 每次调用处理一次连接上的读写
@@ -63,6 +64,9 @@ public:
 
 private:
   UsbPrinter& _printer;
+  PrintServer& _printSvr;
+  bool _ownsUsb=false;
+  uint32_t _epoch=0;
   uint16_t    _port = 3240;
   int         _listenFd = -1;
   int         _clientFd = -1;

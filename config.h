@@ -14,7 +14,7 @@
 //            不需要理解任何页面语言，GDI / 主机型打印机同样可用。
 // ============================================================
 
-#define FW_VERSION "2.9.7"
+#define FW_VERSION "2.9.8-dev"
 
 //  兼容性说明（v2.4.0）：
 //   打印数据全程透明转发，固件不理解任何页面描述语言，因此
@@ -59,7 +59,7 @@
 #define USB_RECOVER_AFTER         1       // 连续几次"传输无回调"就触发一次自愈
 #define USB_RECOVER_MAX_PER_JOB   2       // 单份作业最多自愈几次（防止对已死的机器反复空等）
 #define USB_RECOVER_MAX_WAIT_MS   1200    // 自愈各步骤的等待上限（要短，别再把任务堵死）
-#define USB_RECOVER_RETRY         1       // 自愈后是否原地重试刚才失败的那块数据
+#define USB_RECOVER_RETRY         0       // 自愈后是否原地重试刚才失败的那块数据
 
 // 控制性小写入（ESC @ 复位、换页符 FF）的单块等待上限。
 // 这类写入只有 1~2 个字节，打印机若连它都不收，说明已经死了 —— 等 30 秒
@@ -119,11 +119,12 @@
 // 被取消的打印作业留下的半开连接等），_currentJob 就会永远 active，
 // 之后所有打印都被"打印机忙"拒绝，且不会自行恢复 —— 只能重启板子。
 // 下面两个超时让固件自愈，无需重启。
+#define PRINT_QUEUE_WAIT_MS     120000UL  // 等待 TCP/IPP 通道的最长时间（无磁盘 spool）
 #define JOB_NODATA_TIMEOUT_MS     15000   // 连上后一直没收到任何数据 → 判定空连接，快速断开
 // RAW 9100 没有作业长度字段。Windows 发送完数据后会等服务端关闭，而旧固件又等 Windows
 // 先关闭，双方互等到约 60 秒，队列一直显示“正在打印”。已有数据全部下发后，TCP 连续静默
 // 1.5 秒即可认定本作业发送完毕，由服务端主动关闭连接。
-#define JOB_DATA_IDLE_END_MS       1500
+#define JOB_DATA_IDLE_END_MS      15000  // Raw 无长度字段；兼容等待服务端 FIN 的客户端，非确定 EOF
 // 发出 FIN 之后，等多久才 stop() 真正释放 fd。
 // 必须给 lwIP 留出把 FIN 放进发送队列并刷出去的时间 —— 紧跟着 stop() 会让
 // lwIP 在"还有未发送数据"的情况下直接 abort（发 RST 而不是 FIN），

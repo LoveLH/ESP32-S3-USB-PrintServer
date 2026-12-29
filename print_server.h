@@ -7,6 +7,8 @@
 #include <freertos/semphr.h>
 #include "usb_printer.h"
 #include "config.h"
+#include "job_queue.h"
+#include <atomic>
 
 // 注意 clientIP / 最后一笔作业描述都是定长 char[] 而不是 String：
 // v2.5.0 起 PrintServer 跑在独立任务上，这些字段会被 Web 线程同时读，
@@ -65,18 +67,29 @@ public:
   OpState resetState();
   String  resetMsg();
 
-  // WiFi 重新连上时调用：重新起监听、丢掉半死的旧连接
+  // Network epochs invalidate only connections from a lost/reconfigured link.
+  void onNetworkDown();
   void onNetworkUp();
-
-  // --- IPP / AirPrint 通路（v2.7.0）---
-  // IPP 的 Print-Job 要"边收边转"，不能在 PrintServer 的作业缓冲里攒完再发
-  // （一张 A4 彩色光栅几 MB，S3 只有 2MB PSRAM，攒不下）。
-  // 所以 IPP 侧直接调 UsbPrinter::sendData() 转发，
-  // 由这里负责**通道互斥**：占用期间 :9100 的新连接要被拒绝，
-  // 且本任务的作业计时/记账让位给 IPP 作业。
-  bool beginExternalJob(const char* clientIP);
+  uint32_t networkEpoch() const { return _networkEpoch.load(); }
+  bool networkReady() const { return _networkReady.load(); }
+  bool channelBusy();
+  void setAdmissionPaused(bool paused) { _admissionPaused.store(paused); }
+  JobQueue::Snapshot queueSnapshot();
+  uint32_t queueExternalJob(const char* clientIP);
+  bool beginExternalJob(uint32_t ticket);
+  bool isQueued(uint32_t ticket);
+  bool cancelQueuedJob(uint32_t ticket);
+  void updateExternalProgress(size_t received,size_t sent);
   void endExternalJob(bool success, size_t bytes);
-  bool externalJobActive() const { return _extJobActive; }
+  bool beginUsbIpSession();
+  void endUsbIpSession();
+  const char* finishState() const;
+  uint32_t lastRxAge() const { return millis() - _lastActivityMs; }
+  uint32_t lastUsbAge() const { return millis() - _lastSentMs; }
+  uint32_t lastBackAge() const { return millis() - _lastBackMs; }
+  int diagnosticFd() const { return _diagnosticFd.load(); }
+  uint32_t getBackpressureCount() const { return _backpressure.load(); }
+  uint32_t getLinkAbortCount() const { return _linkAborts.load(); }
 
 private:
   struct OpSlot {
@@ -92,6 +105,33 @@ private:
   UsbPrinter& _printer;
   WiFiServer  _server;
   WiFiClient  _client;
+  struct WaitSlot {
+    WiFiClient client;
+    uint32_t ticket=0, since=0;
+    bool used=false;
+  };
+  WaitSlot _waiting[JobQueue::CAPACITY];
+  JobQueue _jobs;
+  std::atomic<bool> _networkReady{true}, _admissionPaused{false};
+  std::atomic<uint32_t> _networkEpoch{1};
+  uint32_t _seenEpoch=1;
+  std::atomic<int> _diagnosticFd{-1};
+  std::atomic<uint32_t> _backpressure{0}, _linkAborts{0};
+  size_t _rxPending=0, _rxOffset=0;
+  size_t _rawHead=0,_rawTail=0,_rawUsed=0;
+  unsigned long _lastBackMs=0, _finHardStartMs=0, _lastListenTry=0;
+  bool _usbTouched=false, _peerEof=false, _finishSuccess=false;
+  uint32_t _rawRxDropped=0;
+  void _serviceQueue();
+  void _dropWaiting(WaitSlot& w);
+  void _closeRaw(bool resetSocket=false);
+  void _completeRaw(bool success);
+  uint32_t _enqueue(JobQueue::Owner owner, const char* peer);
+  bool _acquire(uint32_t id, JobQueue::Owner owner);
+  bool _exclusive(JobQueue::Owner owner,const char* peer);
+  void _release(JobQueue::Owner owner);
+  JobQueue::Owner _owner();
+  void _beginRaw(WaitSlot& w);
   PrintJob    _currentJob;
 
   uint32_t _totalJobs;
@@ -126,10 +166,9 @@ private:
   // 已发出 FIN、fd 等待释放的时刻（0 = 没有待释放的连接）
   unsigned long _closeSentMs = 0;
   // IPP 作业占用通道（v2.7.0）：期间 :9100 不接受新连接
-  volatile bool _extJobActive = false;
-  volatile bool _netUpReq = false;        // onNetworkUp() 只置位，打印任务里执行
+
   portMUX_TYPE  _chanMux = portMUX_INITIALIZER_UNLOCKED;   // 打印通道占用的原子检查
-  void _doNetworkUp();
+  void _doNetworkChange();
 
   void _handleClient();
   // 把打印机回吐的数据搬回 TCP（双向支持）：Windows 轮询状态、PJL 查询、缺纸卡纸告警都走这条路

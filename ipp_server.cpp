@@ -1,6 +1,7 @@
 #include "ipp_server.h"
 #include "crashlog.h"
 #include <lwip/sockets.h>
+#include <errno.h>
 #include <lwip/inet.h>
 #include <esp_netif.h>
 
@@ -200,6 +201,7 @@ String IppServer::_localIp() const {
 }
 
 bool IppServer::begin() {
+  _listenEpoch=_printSvr.networkEpoch();
   _listenFd = socket(AF_INET, SOCK_STREAM, 0);
   if (_listenFd < 0) {
     Serial.println("[IPP] socket 创建失败");
@@ -232,7 +234,14 @@ bool IppServer::begin() {
 }
 
 void IppServer::task() {
-  if (_listenFd < 0) return;
+  uint32_t epoch=_printSvr.networkEpoch();
+  if(epoch!=_listenEpoch) {
+    if(_listenFd>=0) close(_listenFd);
+    _listenFd=-1; _listenEpoch=epoch;
+    if(_printSvr.networkReady()) begin();
+  }
+  if(!_printSvr.networkReady()) return;
+  if (_listenFd < 0) { delay(250); begin(); return; }
   struct sockaddr_in peer;
   socklen_t plen = sizeof(peer);
   int fd = accept(_listenFd, (struct sockaddr*)&peer, &plen);
@@ -293,7 +302,13 @@ void IppServer::_handleConnection(int fd) {
   int lc = _indexOfCI(hdr, "content-length:");
   if (lc >= 0) {
     int e = hdr.indexOf("\r\n", lc);
-    contentLength = (size_t)strtoul(hdr.substring(lc + 15, e).c_str(), NULL, 10);
+    String value=hdr.substring(lc+15,e); value.trim();
+    if(value.length() && value.length()<=10) {
+      char* end=nullptr; errno=0;
+      unsigned long parsed=strtoul(value.c_str(),&end,10);
+      if(!errno && end && *end==0 && value[0]>='0' && value[0]<='9' && parsed<=512UL*1024*1024)
+        contentLength=(size_t)parsed;
+    }
   }
   int ct = _indexOfCI(hdr, "content-type:");
   if (ct >= 0) {
@@ -353,17 +368,23 @@ void IppServer::_handleConnection(int fd) {
     return;
   }
 
-  // 客户端带 Expect: 100-continue 时必须先回 100，否则它会一直等不发 body
-  if (_indexOfCI(hdr, "expect: 100-continue") >= 0) {
-    const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
-    send(fd, cont, strlen(cont), 0);
-  }
   // 分块传输未实现：老实回 411，客户端会改用 Content-Length 重发，
   // 而不是把 chunk 长度行当打印数据转给打印机
   if (_indexOfCI(hdr, "transfer-encoding: chunked") >= 0) {
     const char* resp = "HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     send(fd, resp, strlen(resp), 0);
     return;
+  }
+  // Standard RFC 8010: application/ipp with explicit length, no multipart pass-through.
+  // The old multipart fallback could forward MIME headers and corrupt a printer.
+  if(contentLength<8 || boundary.length() || !contentType.startsWith("application/ipp")) {
+    const char* resp="HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    send(fd,resp,strlen(resp),0); return;
+  }
+  // 客户端带 Expect: 100-continue 时必须先回 100，否则它会一直等不发 body
+  if (_indexOfCI(hdr, "expect: 100-continue") >= 0) {
+    const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
+    send(fd, cont, strlen(cont), 0);
   }
   // IPP 头（8 字节）常常和 HTTP 头不在同一个 TCP 段里：读够再解析
   while (raw.length() < headerEnd + 8 && millis() - start < 10000) {
@@ -374,6 +395,10 @@ void IppServer::_handleConnection(int fd) {
 
   // 请求头之后的字节已经在 raw 里（可能包含 IPP 头的开头）
   String headerBlob = raw.substring(headerEnd);
+  if(headerBlob.length()>contentLength) {
+    const char* resp="HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    send(fd,resp,strlen(resp),0); return;
+  }
 
   // 解析 IPP 请求头
   uint16_t opId = 0;
@@ -419,16 +444,10 @@ void IppServer::_handleConnection(int fd) {
       return;
     }
     case IPP_OP_CANCEL_JOB: {
-      if (_jobActive) {
-        _jobState = IPP_JOB_CANCELED;
-        _jobsFailed++;
-        _jobActive = false;
-      }
-      String body;
-      beginResponse(body, IPP_STATUS_OK, reqId);
-      body += (char)IPP_TAG_END;
-      _sendIppResponse(fd, IPP_STATUS_OK, reqId, body);
-      return;
+      // Single HTTP worker cannot service another request during an active stream.
+      // Waiting jobs are cancelable via authenticated management queue.
+      String body; beginResponse(body,IPP_STATUS_OP_NOT_SUPPORTED,reqId);
+      body+=(char)IPP_TAG_END; _sendIppResponse(fd,IPP_STATUS_OP_NOT_SUPPORTED,reqId,body); return;
     }
     case IPP_OP_PRINT_JOB: {
       _handlePrintJob(fd, reqId, contentType.c_str(), boundary.c_str(),
@@ -491,8 +510,18 @@ void IppServer::_sendIppResponse(int fd, uint16_t statusCode, uint32_t reqId,
                    "Content-Length: %u\r\n"
                    "Connection: close\r\n\r\n",
                    (unsigned)body.length());
-  send(fd, head, n, 0);
-  if (body.length()) send(fd, body.c_str(), body.length(), 0);
+  auto writeAll=[&](const char* p,size_t len) {
+    unsigned long start=millis(); size_t offset=0;
+    while(offset<len && millis()-start<10000) {
+      int rc=send(fd,p+offset,len-offset,MSG_DONTWAIT);
+      if(rc>0) offset+=(size_t)rc;
+      else if(rc<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR)) delay(5);
+      else return false;
+    }
+    return offset==len;
+  };
+  if(n>0 && (size_t)n<sizeof(head) && writeAll(head,(size_t)n) && body.length())
+    writeAll(body.c_str(),body.length());
 }
 
 // ---------------------------------------------------------------
@@ -526,7 +555,7 @@ String IppServer::_buildPrinterAttributes(uint32_t reqId, const String& requeste
   addEnumAttr(body, IPP_A_OPS_SUPPORTED, IPP_OP_PRINT_JOB);
   addEnumExtra(body, IPP_OP_VALIDATE_JOB);
   addEnumExtra(body, IPP_OP_GET_JOBS);
-  addEnumExtra(body, IPP_OP_CANCEL_JOB);
+  // Cancel-Job not advertised until a concurrent IPP control path exists.
   addEnumExtra(body, IPP_OP_GET_JOB_ATTRIBUTES);
   addEnumExtra(body, IPP_OP_GET_PRINTER_ATTRIBUTES);
   addStrAttr(body, IPP_VAL_CHARSET, IPP_A_CHARSET_CONFIGURED, "utf-8");
@@ -554,7 +583,7 @@ String IppServer::_buildJobAttributes(uint32_t reqId, int32_t jobId) {
   beginResponse(body, IPP_STATUS_OK, reqId);
   body += (char)IPP_TAG_JOB_ATTRS;
   addIntAttr(body, IPP_A_JOB_ID, jobId);
-  addEnumAttr(body, IPP_A_JOB_STATE, _jobActive ? (int32_t)_jobState : (int32_t)IPP_JOB_COMPLETED);
+  addEnumAttr(body, IPP_A_JOB_STATE, (int32_t)_jobState);
   addKeywordAttr(body, IPP_A_JOB_STATE_REASONS, "none");
   addNameAttr(body, IPP_A_JOB_NAME, _jobName);
   char uri[96];
@@ -580,20 +609,34 @@ bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
     return false;
   }
 
-  // 占用打印通道（与 :9100 互斥）
-  if (!_printSvr.beginExternalJob("ipp")) {
-    markStage("ipp-nochan", __LINE__);
-    String body;
-    beginResponse(body, IPP_STATUS_BUSY, reqId);
-    body += (char)IPP_TAG_END;
-    _sendIppResponse(fd, IPP_STATUS_BUSY, reqId, body);
-    return false;
+  // Queue metadata only; leave body on TCP, so waiting clients experience backpressure.
+  _jobEpoch=_printSvr.networkEpoch();
+  struct sockaddr_in peer={}; socklen_t plen=sizeof(peer);
+  char peerIp[16]="ipp";
+  if(getpeername(fd,(struct sockaddr*)&peer,&plen)==0)
+    strncpy(peerIp,inet_ntoa(peer.sin_addr),sizeof(peerIp)-1);
+  const uint32_t ticket=_printSvr.queueExternalJob(peerIp);
+  unsigned long queuedAt=millis();
+  bool acquired=false;
+  while(ticket && _printSvr.isQueued(ticket) && _printSvr.networkReady() &&
+        _printSvr.networkEpoch()==_jobEpoch && millis()-queuedAt<PRINT_QUEUE_WAIT_MS) {
+    if(_printer.isReady() && _printSvr.beginExternalJob(ticket)) { acquired=true; break; }
+    uint8_t b; int r=recv(fd,&b,1,MSG_PEEK|MSG_DONTWAIT);
+    if((r==0 && headerBlob.length()<contentLength) ||
+       (r<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)) break;
+    delay(20);
+  }
+  if(!acquired) {
+    _printSvr.cancelQueuedJob(ticket);
+    String body; beginResponse(body,IPP_STATUS_BUSY,reqId); body+=(char)IPP_TAG_END;
+    _sendIppResponse(fd,IPP_STATUS_BUSY,reqId,body); return false;
   }
 
   _jobActive   = true;
   ++_jobId;
   _jobState    = IPP_JOB_PROCESSING;
   _jobBytes    = 0;
+  _usbAttempted=false;
   _jobStartMs  = millis();
   Serial.printf("[IPP] 开始作业 job-id=%d len=%u\n", (int)_jobId, (unsigned)contentLength);
 
@@ -606,7 +649,8 @@ bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
   _jobState = (written > 0) ? IPP_JOB_COMPLETED : IPP_JOB_ABORTED;
   if (written > 0) _jobsAccepted++; else _jobsFailed++;
   _jobActive = false;
-  _printSvr.endExternalJob(written > 0, (size_t)written);
+  if(written<=0 && _usbAttempted) _printer.markInterrupted();
+  _printSvr.endExternalJob(written > 0, _jobBytes);
   Serial.printf("[IPP] 作业 job-id=%d 结束，转发 %d 字节，状态=%d\n",
                 (int)_jobId, written, (int)_jobState);
 
@@ -630,6 +674,7 @@ bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
 // 往打印机写数据
 size_t IppServer::_writeToPrinter(const uint8_t* buf, size_t len) {
   if (len == 0) return 0;
+  _usbAttempted=true;
   int sent = _printer.sendData(buf, len);
   {
     char d[48];
@@ -656,179 +701,52 @@ size_t IppServer::_writeToPrinter(const uint8_t* buf, size_t len) {
 //   B 扫描属性段找到 end-of-attributes-tag
 int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength,
                              const String& headerBlob) {
-  markStage("ipp-stream", __LINE__);
+  if((boundary && *boundary) || !contentLength || headerBlob.length()>contentLength) return -1;
   uint8_t buf[1024];
-  size_t total = 0;
-
-  const bool multi = (boundary && *boundary);
-  const String endMark = multi ? (String("\r\n--") + boundary) : String();
-  // 起点标记：multipart 用第二段的开头；非 multipart 用 IPP 的结束标签。
-  // ⚠️⚠️ IPP 的 end-of-attributes-tag 是**单字节 0x03**（RFC 8010 §3.1），
-  //    不是"整数 0x03 的 4 字节大端编码"（0x03 00 00 00）——
-  //    写成 4 字节就永远匹配不上，表现为"作业数据一个字节都没转发"。
-  // 起点标记（用 char* + 长度，配合字节级 findBytes）：
-  //   multipart  → "\r\n--<boundary>"（第二段的开头）
-  //   非 multipart → 单字节 0x03（IPP 的 end-of-attributes-tag，RFC 8010 §3.1）
-  // ⚠️ 必须用**具名** String 变量持有标记：`(expr).c_str()` 指向临时对象，
-  //    语句结束就析构 → 悬垂指针。
-  // ⚠️ 用显式 uint8_t 数组而不是 String("\x03", 1)：
-  //    Arduino String 的 (const char*, unsigned int) 构造函数配合含 \0 的字面量时
-  //    行为不可靠（实测 indexOf 永远找不到）。直接用字节数组最稳。
-  static const uint8_t kEofTag[1] = { 0x03 };
-  String markStr = multi ? (String("\r\n--") + boundary) : String();
-  const char*  startMark    = multi ? markStr.c_str() : (const char*)kEofTag;
-  const size_t startMarkLen = multi ? markStr.length() : 1;
-  // multipart 的宽松版起点标记：部分客户端段之间不严格用 "\r\n--B"，
-  // 直接用 "--B"。找不到严格版时用它兜底。
-  const String looseMarkStr = multi ? (String("--") + boundary) : String();
-  const char*  looseMark    = multi ? looseMarkStr.c_str() : NULL;
-  const size_t looseMarkLen = looseMarkStr.length();
-
-  String pending;              // 跨块扫描用，长度受限
-  bool   inData = false;       // 是否已进入文件数据区
-  bool   skipPartHead = multi; // 数据区开头还要跳过第二段的 MIME 头
-  size_t bodyGot = 0;          // 已从 socket 收到的 body 字节数
-
-  // 数据区处理：转发给打印机，multipart 时找结束边界。返回 true 表示作业数据已结束。
-  auto feedData = [&](const uint8_t* p, size_t n) -> bool {
-    if (endMark.length()) {
-      pending.concat(p, (unsigned int)n);
-      int at = findBytes(pending, endMark.c_str(), endMark.length());
-      if (at >= 0) {
-        size_t usable = (size_t)at;
-        while (usable > 0 && (pending[usable-1] == '\r' || pending[usable-1] == '\n')) usable--;
-        total += _writeToPrinter((const uint8_t*)pending.c_str(), usable);
-        pending = "";
-        return true;
-      }
-      // 没找到完整标记：保留尾巴（标记可能被切断），前面的都转发
-      size_t keep = endMark.length() + 4;
-      if (pending.length() > keep) {
-        size_t send = pending.length() - keep;
-        total += _writeToPrinter((const uint8_t*)pending.c_str(), send);
-        pending = pending.substring(send);
-      }
-      return false;
-    }
-    total += _writeToPrinter(p, n);
-    return false;
+  String pending;
+  bool inData=false;
+  size_t total=0, bodyGot=0, payloadReceived=0;
+  bool failed=false;
+  auto transfer=[&](const uint8_t* p,size_t n) {
+    if(!n) return true;
+    if(!_printSvr.networkReady() || _printSvr.networkEpoch()!=_jobEpoch) return false;
+    payloadReceived+=n;
+    size_t wrote=_writeToPrinter(p,n); total+=wrote; _jobBytes=total;
+    _printSvr.updateExternalProgress(payloadReceived,total);
+    return wrote==n;
   };
-
-  // 处理一段数据。返回 true 表示作业数据已结束。
-  auto feed = [&](const uint8_t* p, size_t n) -> bool {
-    if (inData && skipPartHead) {
-      // multipart 第二段的 MIME 头被切到了下一块：先攒齐再进数据区
-      // （旧版在数据区分支里不检查 skipPartHead，MIME 头会被当打印数据发出去）
-      pending.concat(p, (unsigned int)n);
-      int he = pending.indexOf("\r\n\r\n");
-      if (he < 0) {
-        if (pending.length() <= 2048) return false;
-        he = -4;                                   // 异常：放弃跳过，原样转发
-      }
-      String rest = pending.substring((size_t)(he + 4));
-      pending = "";
-      skipPartHead = false;
-      if (!rest.length()) return false;
-      return feedData((const uint8_t*)rest.c_str(), rest.length());
-    }
-    if (inData) return feedData(p, n);
-
-    // —— 还在找数据区起点 ——
-    pending.concat(p, (unsigned int)n);
-    int at;
-    size_t markLen;
-    if (!multi) {
-      // v2.9.7：按 RFC 8010 逐个属性走到 end-of-attributes-tag。
-      // 旧版"找第一个 0x03 字节"会命中 request-id（如 00 00 00 03）、
-      // 长度字节或属性值里的 0x03，把属性当打印数据发出去或截断作业。
-      long e = _findIppDataStart((const uint8_t*)pending.c_str(), pending.length());
-      if (e == -2) {                       // 属性段格式错：兜底按旧逻辑
-        at = findBytes(pending, (const char*)kEofTag, 1);
-      } else {
-        at = (e >= 0) ? (int)(e - 1) : -1; // e 是数据起点，tag 在 e-1
-      }
-      markLen = 1;
-      if (e == -1) return false;   // 属性段没收全：继续攒（不能截断，要从头解析；循环末尾有兜底）
-    } else {
-      at = findBytes(pending, startMark, startMarkLen);
-      if (at < 0 && looseMark) at = findBytes(pending, looseMark, looseMarkLen);
-      markLen = (at >= 0 && findBytes(pending, startMark, startMarkLen) == at)
-                ? startMarkLen : looseMarkLen;
-    }
-    {
-      char d[48];
-      snprintf(d, sizeof(d), "m%u@%d/%u", (unsigned)startMarkLen, at, (unsigned)pending.length());
-      markIppDiag(d);
-    }
-    if (at < 0) {
-      markStage("ipp-scan", __LINE__);
-      // 保留足够尾巴以防标记被切断（其余丢弃：那是 IPP 属性，不该转给打印机）
-      size_t keep = startMarkLen + 4;
-      if (multi && pending.length() > keep + 64) {
-        pending = pending.substring(pending.length() - keep);
-      }
-      return false;
-    }
-    pending = pending.substring((size_t)at + markLen);
-    inData = true;
-    { char d[48]; snprintf(d,sizeof(d),"found@%d",(int)at); markIppDiag(d); }
-    // multipart：跳过第二段的 MIME 头（到 \r\n\r\n 为止）
-    if (skipPartHead) {
-      int he = pending.indexOf("\r\n\r\n");
-      if (he >= 0) {
-        pending = pending.substring((size_t)he + 4);
-        skipPartHead = false;
-      }
-      // 否则 MIME 头还没收全：下一块由 feed() 顶部的分支接着攒（不截断）
-    }
-    // 已经攒到的数据（若有）立即转发
-    if (pending.length() && !skipPartHead) {
-      { char d[48]; snprintf(d,sizeof(d),"data@%u",(unsigned)pending.length()); markIppDiag(d); }
-      total += _writeToPrinter((const uint8_t*)pending.c_str(), pending.length());
-      pending = "";
-    }
-    return false;
+  auto feed=[&](const uint8_t* p,size_t n)->bool {
+    if(inData) return transfer(p,n);
+    if(pending.length()+n>16384+sizeof(buf) || !pending.concat(p,(unsigned int)n)) return false;
+    long offset=_findIppDataStart((const uint8_t*)pending.c_str(),pending.length());
+    if(offset==-2) return false;
+    if(offset<0) return pending.length()<=16384;
+    if(offset>16384) return false;
+    inData=true;
+    bool ok=transfer((const uint8_t*)pending.c_str()+offset,pending.length()-(size_t)offset);
+    pending="";
+    return ok;
   };
-
-  // 先处理 headerBlob 里已有的部分
-  if (headerBlob.length()) {
-    feed((const uint8_t*)headerBlob.c_str(), headerBlob.length());
-    bodyGot = headerBlob.length();
+  struct timeval tv={1,0}; setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+  if(headerBlob.length()) {
+    bodyGot=headerBlob.length();
+    failed=!feed((const uint8_t*)headerBlob.c_str(),bodyGot);
   }
-
-  // 持续从 socket 读。
-  // ⚠️ recv 是**阻塞**的（socket 只设了 10 秒 SO_RCVTIMEO）——
-  //    数据收完后如果还在等 recv，客户端会等到超时才拿到 IPP 响应。
-  //    所以必须用 Content-Length 计数，收够就停。
-  // v2.9.7：加总时长 / 空闲上限。旧版每次 recv 等 10 秒、无总上限：
-  // 客户端每 9 秒发 1 字节就能永久占住打印通道（:9100 和 IPP 全被堵死）。
-  unsigned long t0 = millis(), lastRx = millis();
-  for (;;) {
-    if (contentLength > 0 && bodyGot >= contentLength) break;
-    if (millis() - lastRx > 30000 || millis() - t0 > (unsigned long)JOB_MAX_DURATION_MS) {
-      markStage("ipp-timeout", __LINE__);
-      break;
-    }
-    int n = recv(fd, buf, sizeof(buf), 0);
-    if (n <= 0) break;                 // 超时 / 出错 / 对端关闭 → 收工
-    lastRx = millis();
-    bodyGot += (size_t)n;
-    if (feed(buf, (size_t)n)) break;    // 遇到结束标记
-    // 非 multipart 时属性段要完整保留才能逐个解析；超过 16KB 一定不正常
-    if (!inData && pending.length() > 16384) break;
+  unsigned long start=millis(),lastRx=millis();
+  while(!failed && bodyGot<contentLength) {
+    if(!_printSvr.networkReady() || _printSvr.networkEpoch()!=_jobEpoch ||
+       millis()-lastRx>30000 || millis()-start>JOB_MAX_DURATION_MS) { failed=true; break; }
+    size_t left=contentLength-bodyGot;
+    int n=recv(fd,buf,left<sizeof(buf)?left:sizeof(buf),0);
+    if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR)) { delay(2); continue; }
+    if(n<=0) { failed=true; break; }
+    bodyGot+=(size_t)n; lastRx=millis();
+    failed=!feed(buf,(size_t)n);
   }
-  // 兜底：始终没找到数据区起点 → 把手上剩的内容也转发出去。
-  // 宁可多发几个字节让打印机报错，也不能"一个字节都没送到"——
-  // 后者表现为 IPP 客户端收到"作业失败"但完全不知道原因。
-  // 数据区里没等到结束边界（连接提前断）：把留着的尾巴也发出去，别吞掉最后几个字节。
-  if (pending.length() && (!inData || !skipPartHead)) {
-    markStage(inData ? "ipp-tail" : "ipp-fallback", __LINE__);
-    { char d[48]; snprintf(d,sizeof(d),"fb%u",(unsigned)pending.length()); markIppDiag(d); }
-    total += _writeToPrinter((const uint8_t*)pending.c_str(), pending.length());
-    pending = "";
+  // No malformed attribute bytes/missing MIME boundary may be forwarded.
+  if(failed || !inData || bodyGot!=contentLength || total==0) {
+    markStage("ipp-incomplete",__LINE__); return -1;
   }
-  markStage("ipp-stream-done", __LINE__);
-  { char d[48]; snprintf(d,sizeof(d),"tot=%u",(unsigned)total); markIppDiag(d); }
-  _jobBytes = total;
+  markStage("ipp-stream-done",__LINE__);
   return (int)total;
 }

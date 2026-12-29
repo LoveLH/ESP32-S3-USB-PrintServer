@@ -59,6 +59,7 @@ static inline uint32_t get32(const uint8_t* p) {
 
 // ---------------------------------------------------------------
 bool UsbIpServer::begin(uint16_t port) {
+  _epoch=_printSvr.networkEpoch();
   _port = port;
   _listenFd = socket(AF_INET, SOCK_STREAM, 0);
   if (_listenFd < 0) { Serial.println("[USBIP] socket 失败"); return false; }
@@ -86,7 +87,15 @@ bool UsbIpServer::begin(uint16_t port) {
 }
 
 void UsbIpServer::task() {
-  if (_listenFd < 0) return;
+  uint32_t epoch=_printSvr.networkEpoch();
+  if(epoch!=_epoch) {
+    _closeClient();
+    if(_listenFd>=0) close(_listenFd);
+    _listenFd=-1; _epoch=epoch;
+  }
+  if(_ownsUsb && _clientFd<0) { _closeClient(); if(_ownsUsb) return; }
+  if(!_printSvr.networkReady()) return;
+  if(_listenFd<0) { delay(250); begin(_port); return; }
   if (_clientFd < 0) {
     _acceptClient();
     return;
@@ -105,7 +114,17 @@ bool UsbIpServer::_acceptClient() {
   socklen_t plen = sizeof(peer);
   int fd = accept(_listenFd, (struct sockaddr*)&peer, &plen);
   if (fd < 0) return false;
-  struct timeval tv = { 20, 0 };
+  struct timeval tv = { 1, 0 };
+  int ka=1; setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&ka,sizeof(ka));
+#ifdef TCP_KEEPIDLE
+  int idle=30; setsockopt(fd,IPPROTO_TCP,TCP_KEEPIDLE,&idle,sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+  int intvl=10; setsockopt(fd,IPPROTO_TCP,TCP_KEEPINTVL,&intvl,sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+  int cnt=3; setsockopt(fd,IPPROTO_TCP,TCP_KEEPCNT,&cnt,sizeof(cnt));
+#endif
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   _clientFd = fd;
@@ -118,19 +137,21 @@ bool UsbIpServer::_acceptClient() {
 
 void UsbIpServer::_closeClient() {
   if (_clientFd >= 0) { close(_clientFd); _clientFd = -1; }
-  if (_attached) {
-    // 把 Bulk IN 端点还给打印机（恢复常驻回读流）
-    _printer.setInStreamSuspended(false);
-    _attached = false;
+  if(_ownsUsb) {
+    // Release the scheduler only after USB/IP stops owning the IN endpoint.
+    if(!_printer.setInStreamSuspended(false)) return; // retry in task()
+    _ownsUsb=false;
+    _printSvr.endUsbIpSession();
     Serial.println("[USBIP] 客户端断开，USB 交还给打印服务");
   }
+  _attached=false;
 }
 
 bool UsbIpServer::_readExact(uint8_t* buf, size_t len, uint32_t timeoutMs) {
   size_t got = 0;
   unsigned long start = millis();
   while (got < len) {
-    if (millis() - start > timeoutMs) return false;
+    if (!_printSvr.networkReady() || _printSvr.networkEpoch()!=_epoch || millis() - start > timeoutMs) return false;
     int n = recv(_clientFd, buf + got, len - got, 0);
     if (n <= 0) {
       if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { delay(2); continue; }
@@ -142,8 +163,9 @@ bool UsbIpServer::_readExact(uint8_t* buf, size_t len, uint32_t timeoutMs) {
 }
 
 bool UsbIpServer::_writeAll(const uint8_t* buf, size_t len) {
-  size_t sent = 0;
+  size_t sent = 0; unsigned long start=millis();
   while (sent < len) {
+    if(!_printSvr.networkReady() || _printSvr.networkEpoch()!=_epoch || millis()-start>20000) return false;
     int n = send(_clientFd, buf + sent, len - sent, 0);
     if (n <= 0) {
       if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { delay(2); continue; }
@@ -239,16 +261,16 @@ void UsbIpServer::_handleOperation() {
     const bool healthy = !_printer.isCtrlHung() && _printer.getLeakedXfers() == 0;
     bool canExport = validBusid && _printer.isReady() && _printer.getUsbInfo().attached &&
                      _printer.ctrlAllowed() && healthy;
-    // 在成功 IMPORT 前确认常驻 IN 已真正完成取消，不与 URB 抢端点。
-    if (canExport) {
-      canExport = _printer.setInStreamSuspended(true);
-      if (!canExport) _printer.setInStreamSuspended(false);
+    // USB/IP is an exclusive session, never interleave with a queued RAW/IPP job.
+    if(canExport) {
+      canExport=_printSvr.beginUsbIpSession();
+      _ownsUsb=canExport;
+      if(canExport) canExport=_printer.setInStreamSuspended(true);
+      if(!canExport && _ownsUsb) {
+        _closeClient(); return;
+      }
     }
-    if (!_sendImportReply(canExport)) {
-      if (canExport) _printer.setInStreamSuspended(false);
-      _closeClient();
-      return;
-    }
+    if(!_sendImportReply(canExport)) { _closeClient(); return; }
     if (canExport) {
       _attached = true;
       Serial.println("[USBIP] 设备已导出，进入 URB 模式（待端到端验证）");

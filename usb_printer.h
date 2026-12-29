@@ -2,6 +2,7 @@
 #define USB_PRINTER_H
 
 #include <Arduino.h>
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include "usb/usb_host.h"
@@ -100,6 +101,13 @@ public:
   bool textTestPageSupported() const;
 
   bool recover();
+  // A failed/partial job may have reached the printer. Never replay it blindly.
+  void markInterrupted() { _needsRecovery.store(true); }
+  bool needsRecovery() const { return _needsRecovery.load(); }
+  uint32_t getRxDropped() const { return _rxDropped.load(); }
+  unsigned getRecoveryAttempts() const { return _recoveryAttempts.load(); }
+  unsigned pendingTransfers() const { return (_ctrlXfer!=nullptr)+(_bulkXfer!=nullptr)+(_inXfer!=nullptr); }
+  bool closePending() const { return _closing || _closePending; }
   uint32_t getRecoverCount() const { return _recoverCount; }
   uint32_t getRecoverOk()    const { return _recoverOk;    }
 
@@ -116,7 +124,7 @@ public:
 
   PrinterState getState() const { return _state; }
   bool isConnected() const { return _state != PRINTER_DISCONNECTED; }
-  bool isReady() const { return _state == PRINTER_READY; }
+  bool isReady() const { return _state == PRINTER_READY && !needsRecovery(); }
   bool hasBulkIn() const { return _epIn != 0; }
   bool isIppDevice() const { return _ippIface; }
   uint32_t getRxBytes() const { return _rxTotal; }
@@ -260,6 +268,7 @@ private:
   // 完成后回调写入环形缓冲，readData() 再取走。
   usb_transfer_t* _inXfer;
   bool            _inBusy;            // 传输是否仍在飞行中
+  bool _inBackpressured=false;
   bool            _inStreamDisabled;  // IN 端点报错后暂停续传
   unsigned long   _inRetryAtMs;       // IN 流下次尝试恢复的时间（0 = 不重试）
   uint8_t*        _rxBuf;
@@ -269,6 +278,11 @@ private:
 
   uint8_t       _consecTimeouts;   // 连续"传输无回调"次数
   unsigned long _stallUntilMs;     // 冷却截止时间（非 0 = 处于快速失败保护期）
+  std::atomic<bool> _needsRecovery{false};
+  std::atomic<unsigned> _recoveryAttempts{0};
+  std::atomic<uint32_t> _rxDropped{0};
+  unsigned long _nextRecoveryMs=0;
+  bool _recoverySeen=false;
   uint8_t       _recoverTrigger;   // 距上次自愈又累计了多少次无回调
   uint8_t       _recoverInJob;     // 本次作业已经自愈过几次（防止对已死的机器反复空等）
   uint32_t      _recoverCount;     // 自愈尝试次数

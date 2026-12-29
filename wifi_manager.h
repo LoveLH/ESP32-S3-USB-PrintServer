@@ -21,6 +21,8 @@ public:
 
   // 主迴圈處理（自動重連 / 後備 AP / 訊號採樣 / 非阻塞配網）
   void task();
+  void setPrintBusy(bool busy) { _printBusy=busy; }
+  bool radioBusy() const { return _scanInProgress || _connActive; }
 
   // 清除已儲存的 WiFi 認證（恢復出廠：設備會重新進入 AP 配網模式）
   void clearCredentials();
@@ -59,6 +61,7 @@ public:
   void reconnect();
 
 private:
+  bool _printBusy=false;
   WifiState _mode;
   String _ssid;
   String _password;

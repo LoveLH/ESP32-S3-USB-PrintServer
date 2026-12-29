@@ -1,4 +1,5 @@
 #include "web_ui.h"
+#include <errno.h>
 #include "crashlog.h"
 #include "esp_task_wdt.h"
 
@@ -175,6 +176,7 @@ void WebUI::begin() {
   _server.on("/api/auth/logout",      HTTP_POST, [this]() { _handleLogout(); });
   _server.on("/api/auth/passwd",      HTTP_POST, [this]() { _handleChangePass(); });
   _server.on("/api/status",           HTTP_GET,  [this]() { _handleStatus(); });
+  _server.on("/api/queue/cancel",     HTTP_POST, [this]() { _handleQueueCancel(); });
   _server.on("/api/wifi/scan",        HTTP_GET,  [this]() { _handleWifiScan(); });
   _server.on("/api/wifi/connect",     HTTP_POST, [this]() { _handleWifiConnect(); });
   _server.on("/api/wifi/connect-state", HTTP_GET, [this]() { _handleWifiConnectState(); });
@@ -372,7 +374,8 @@ void WebUI::_handleStatus() {
   j += "\"offline\":" + String(_printer.portStatusValid() && !_printer.isSelected() ? "true" : "false") + ",";
   j += "\"error\":" + String(_printer.hasError() ? "true" : "false") + ",";
   // 连续无响应时进入快速失败保护（此时网页仍然可用），原因直接告诉用户
-  j += "\"stalled\":" + String(_printer.isStalled() ? "true" : "false") + ",";
+  j += "\"stalled\":" + String((_printer.isStalled() || _printer.needsRecovery()) ? "true" : "false") + ",";
+  j += "\"recoveryRequired\":" + String(_printer.needsRecovery()?"true":"false") + ",";
   j += "\"bidir\":" + String(_printer.isBidirActive() ? "true" : "false") + ",";
   // 回读通道是否处于"暂停、等重试"状态（v2.6.4 起会定时重试）
   j += "\"bidirStalled\":" + String(_printer.isBidirStalled() ? "true" : "false") + ",";
@@ -418,6 +421,27 @@ void WebUI::_handleStatus() {
   j += "\"headHex\":\"" + _jsonEscape(_printSvr.getJobHeadHex()) + "\",";
   j += "\"elapsed\":" + String(job.active ? (millis() - job.startTime) : 0) + "},";
 
+  auto queue=_printSvr.queueSnapshot();
+  j += "\"queue\":{\"owner\":" + String((int)queue.active.owner) + ",\"activeId\":" + String(queue.active.id) +
+       ",\"capacity\":" + String((unsigned)JobQueue::CAPACITY) + ",\"items\":[";
+  for(size_t i=0;i<queue.count;++i) {
+    const auto& e=queue.pending[i]; if(i) j+=",";
+    j += "{\"id\":" + String(e.id) + ",\"kind\":" + String((int)e.owner) +
+         ",\"peer\":\"" + _jsonEscape(String(e.peer)) + "\",\"ageMs\":" + String(millis()-e.since) + "}";
+  }
+  j += "]},";
+  j += "\"diagnostics\":{\"epoch\":" + String(_printSvr.networkEpoch()) +
+       ",\"fd\":" + String(_printSvr.diagnosticFd()) +
+       ",\"finish\":\"" + String(_printSvr.finishState()) + "\",\"lastRxAgeMs\":" + String(_printSvr.lastRxAge()) +
+       ",\"lastUsbAgeMs\":" + String(_printSvr.lastUsbAge()) +
+       ",\"lastBackAgeMs\":" + String(_printSvr.lastBackAge()) +
+       ",\"tcpBackpressure\":" + String(_printSvr.getBackpressureCount()) +
+       ",\"linkAborts\":" + String(_printSvr.getLinkAbortCount()) +
+       ",\"usbRxDropped\":" + String(_printer.getRxDropped()) +
+       ",\"recoveryAttempts\":" + String(_printer.getRecoveryAttempts()) +
+       ",\"usbPending\":" + String(_printer.pendingTransfers()) +
+       ",\"usbDetachedPending\":" + String(_printer.getLeakedXfers()) +
+       ",\"usbClosePending\":" + String(_printer.closePending()?"true":"false") + "},";
   j += "\"stats\":{";
   j += "\"totalJobs\":" + String(_printSvr.getTotalJobs()) + ",";
   j += "\"totalBytes\":" + String(_printSvr.getTotalBytes()) + ",";
@@ -445,16 +469,35 @@ void WebUI::_handleStatus() {
   _server.send(200, "application/json; charset=utf-8", j);
 }
 
+void WebUI::_handleQueueCancel() {
+  if(!_requireAuth()) return;
+  String value=_server.arg("id"); char* end=nullptr; errno=0;
+  unsigned long id=strtoul(value.c_str(),&end,10);
+  bool ok=value.length()>0 && value.length()<=10 && value[0]>='0' && value[0]<='9' &&
+          errno==0 && end && *end==0 && id && _printSvr.cancelQueuedJob((uint32_t)id);
+  _server.send(ok?200:409,"application/json; charset=utf-8",
+    ok?"{\"success\":true}":"{\"success\":false,\"error\":\"作业已经开始或不存在\"}");
+}
 void WebUI::_handleWifiScan() {
   // 配网场景（出厂默认密码）也必须能扫描，否则新设备根本配不了网
   if (!_requireAuth(true)) return;
   bool start = _server.hasArg("start") && _server.arg("start") == "1";
+  if(start && _printSvr.channelBusy()) {
+    _server.send(409,"application/json; charset=utf-8",
+      "{\"busy\":true,\"scanning\":false,\"err\":true,\"list\":[]}");
+    return;
+  }
   _server.send(200, "application/json; charset=utf-8", _wifi.scanNetworks(start));
 }
 
 void WebUI::_handleWifiConnect() {
   // 配网是最基础的功能，出厂默认密码状态下也允许（否则新设备根本连不上网）
   if (!_requireAuth(true)) return;
+  if(_printSvr.channelBusy()) {
+    _server.send(409,"application/json; charset=utf-8",
+      "{\"success\":false,\"error\":\"有打印任务或USB接管，请等空闲再换网络\"}");
+    return;
+  }
   String ssid = _server.arg("ssid");
   String pass = _server.arg("password");
   if (ssid.length() == 0 || ssid.length() > 32 ||
@@ -648,7 +691,11 @@ code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color
         <div class="row"><span class="k">已发往 USB</span><span class="v" id="j-sent">—</span></div>
         <div class="row"><span class="k">回读已回收</span><span class="v" id="j-ret">—</span></div>
         <div class="row"><span class="k">速率 / 用时</span><span class="v" id="j-rate">—</span></div>
-        <div class="hint">Raw Socket :9100 &middot; 同一时刻只接受一个连接</div>
+        <div class="row"><span class="k">通道</span><span class="v" id="q-owner">—</span></div>
+        <div class="row"><span class="k">收尾阶段</span><span class="v" id="q-finish">—</span></div>
+        <div class="row"><span class="k">等待队列</span><span class="v" id="q-count">0</span></div>
+        <div id="q-items"></div>
+        <div class="hint">Raw :9100 / IPP FIFO &middot; 同一时刻只占用一个 USB 通道；等待客户端必须在线，已发送不代表物理出纸完成。</div>
       </div>
 
       <div class="card">
@@ -657,7 +704,7 @@ code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color
         <div class="row"><span class="k">累计数据量</span><span class="v" id="s-bytes">0 B</span></div>
         <div class="row"><span class="k">失败作业</span><span class="v" id="s-fail">0</span></div>
         <div class="row"><span class="k">USB 传输错误</span><span class="v" id="s-txerr">0</span></div>
-        <div class="row"><span class="k">忙时拒绝连接</span><span class="v" id="s-rej">0</span></div>
+        <div class="row"><span class="k">队列满/拒绝连接</span><span class="v" id="s-rej">0</span></div>
         <div class="row"><span class="k">最近一次</span><span class="v" id="s-last">—</span></div>
       </div>
 
@@ -933,7 +980,8 @@ function refresh(){
 
      // 打印机
      var ps=d.printer.state;
-     if(ps===3) setB('p-state','b-green pulse','打印中');
+     if(d.printer.recoveryRequired) setB('p-state','b-red','待恢复');
+     else if(ps===3) setB('p-state','b-green pulse','打印中');
      else if(ps===2) setB('p-state','b-green','就绪');
      else if(ps===1) setB('p-state','b-yellow','初始化中');
      else setB('p-state','b-red','未连接');
@@ -961,7 +1009,8 @@ function refresh(){
 
      var st=d.printer.stalled;
      show('prStall',st);
-     if(st)$('prStallTxt').innerHTML='<b>打印机连续无响应，已进入保护期。</b>此期间新作业会立刻失败返回，'+
+     if(d.printer.recoveryRequired) $('prStallTxt').textContent=d.printer.stallReason||'上次作业中断：待 USB 恢复，必要时人工复位或重插。';
+     else if(st)$('prStallTxt').innerHTML='<b>打印机连续无响应，已进入保护期。</b>此期间新作业会立刻失败返回，'+
        '但网页保持可用。原因：'+esc(d.printer.stallReason)+'。请先检查打印机是否缺纸、卡纸或处于错误状态。';
 
      // USB
@@ -992,6 +1041,22 @@ function refresh(){
      $('j-sent').textContent=kb(d.job.bytesSent);
      $('j-ret').textContent=kb(d.job.bytesReturned);
 
+     var q=d.queue||{owner:0,items:[],capacity:4};
+     $('q-owner').textContent=['空闲','RAW','IPP','USB/IP独占','维护'][q.owner]||'未知';
+     $('q-finish').textContent=(d.diagnostics&&d.diagnostics.finish)||'—';
+     $('q-count').textContent=q.items.length+' / '+q.capacity;
+     var list=$('q-items'); list.textContent='';
+     q.items.forEach(function(e,i){
+       var row=document.createElement('div');row.className='row';
+       var lbl=document.createElement('span');lbl.className='k';
+       lbl.textContent=(i+1)+'. #'+e.id+' '+(e.kind===1?'RAW':'IPP')+' '+e.peer;
+       var button=document.createElement('button');button.className='btn btn-sm btn-ghost';
+       button.textContent='取消';button.onclick=function(){
+         if(confirm('取消等待作业 #'+e.id+'？')) post('/api/queue/cancel','id='+encodeURIComponent(e.id))
+           .then(function(r){toast(r.success?'已取消':(r.error||'无法取消'),r.success?'ok':'err')});
+       };
+       row.appendChild(lbl);row.appendChild(button);list.appendChild(row);
+     });
      // 统计
      $('s-jobs').textContent=d.stats.totalJobs;
      $('s-bytes').textContent=kb(d.stats.totalBytes);
@@ -1056,6 +1121,7 @@ function scanWifi(){
     fetch('/api/wifi/scan'+(first?'?start=1':''),{credentials:'same-origin'}).then(function(r){
       if(r.status===401){needLogin();throw new Error('401')} return r.json()})
     .then(function(d){
+      if(d.busy){sel.innerHTML='<option value="">-- 选择网络 --</option>';toast("打印进行中，暂不扫描网络","err");return}
       if(first){first=false;seq0=d.seq;}
       if(d.seq!==seq0 && !d.scanning){done(d);return}
       if(Date.now()-t0<20000){setTimeout(poll,1000);return}
@@ -1171,6 +1237,9 @@ void WebUI::_handleOtaUpload() {
       }
     }
 
+    if(_printSvr.channelBusy() || _printer.needsRecovery()) {
+      _otaRejected=true; _otaError="有打印作业或设备待恢复，请空闲后升级"; return;
+    }
     Serial.printf("[OTA] 开始写入: %s\n", up.filename.c_str());
 
     // 写 flash 前先把打印任务挂起，避免 USB 主机在 flash 操作期间活动导致崩溃

@@ -69,6 +69,9 @@ private:
   char        _jobName[64] = {0};
   char        _clientIP[16] = {0};
   size_t      _jobBytes = 0;
+  uint32_t    _jobEpoch = 0;
+  bool        _usbAttempted = false;
+  uint32_t    _listenEpoch = 0;
   uint32_t    _jobsAccepted = 0;
   uint32_t    _jobsFailed = 0;
   unsigned long _jobStartMs = 0;

@@ -224,7 +224,7 @@ void WiFiManager::task() {
   }
 
   // ---- 网页配网：等 HTTP 响应先发出去（≥300ms）再动射频 ----
-  if (_connQueued && millis() - _connStartMs >= 300) {
+  if (_connQueued && !_printBusy && millis() - _connStartMs >= 300) {
     _connQueued = false;
     _startConnect(false);
   }
@@ -281,6 +281,7 @@ void WiFiManager::_scanTask() {
   }
 
   if (!_scanWanted) return;
+  if (_printBusy) { _scanWantedMs=millis(); return; }
   if (millis() - _scanWantedMs > 15000) {          // 一直启动不了：放弃并告诉前端
     _scanWanted = false;
     _scanErr    = true;

@@ -46,7 +46,7 @@ WiFiManager  wifiMgr;
 PrintServer  printSvr(usbPrinter);
 WebUI        webUI(wifiMgr, usbPrinter, printSvr);
 IppServer    ippSvr(usbPrinter, printSvr);
-UsbIpServer  usbipSvr(usbPrinter);
+UsbIpServer  usbipSvr(usbPrinter,printSvr);
 
 // --- USB Host 后台任务 ---
 TaskHandle_t usbTaskHandle = NULL;
@@ -74,6 +74,7 @@ static bool mdnsStarted = false;
 static bool otaStarted  = false;
 static bool wdtArmed    = false;
 static uint32_t lastLinkEpoch = 0;
+static bool lastNetworkReady=false;
 
 void usbHostTask(void* param) {
   Serial.println("[Task] USB Host 任务已启动");
@@ -347,6 +348,8 @@ void setup() {
 
   // 7. 打印服务独立任务（必须在 WDT 初始化之后，任务里会把自己挂上看门狗）
   lastLinkEpoch = wifiMgr.getLinkEpoch();
+  lastNetworkReady=wifiMgr.isConnected();
+  if(!lastNetworkReady) printSvr.onNetworkDown();
   xTaskCreatePinnedToCore(
     printTask, "print_svr", PRINT_TASK_STACK_SIZE, NULL,
     PRINT_TASK_PRIORITY, &printTaskHandle, PRINT_TASK_CORE
@@ -380,7 +383,15 @@ void setup() {
 void loop() {
   if (wdtArmed) esp_task_wdt_reset();
 
+  wifiMgr.setPrintBusy(printSvr.channelBusy());
   wifiMgr.task();
+  printSvr.setAdmissionPaused(wifiMgr.radioBusy());
+  bool connected=wifiMgr.isConnected();
+  bool linkChanged=connected!=lastNetworkReady;
+  if(linkChanged) {
+    lastNetworkReady=connected;
+    if(connected) printSvr.onNetworkUp(); else printSvr.onNetworkDown();
+  }
 
   // 通过网页配网后 WiFi 才连上——这里补启动 mDNS 和 OTA。
   // 注意：AP 配网模式下后台试连会让 isConnected() 先于 getMode() 变化，两者都要判断。
@@ -404,7 +415,7 @@ void loop() {
       MDNS.end();
       mdnsStarted = false;
       setupMDNS();
-      printSvr.onNetworkUp();
+      if(connected && !linkChanged) printSvr.onNetworkUp();
       setLED(LED_WIFI_OK);
     }
   }

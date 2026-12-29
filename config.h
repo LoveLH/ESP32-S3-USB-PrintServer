@@ -14,7 +14,7 @@
 //            不需要理解任何页面语言，GDI / 主机型打印机同样可用。
 // ============================================================
 
-#define FW_VERSION "2.9.8-dev"
+#define FW_VERSION "2.10.0-dev"
 
 //  兼容性说明（v2.4.0）：
 //   打印数据全程透明转发，固件不理解任何页面描述语言，因此
@@ -159,7 +159,8 @@
 
 // --- OTA ---
 #define OTA_HOSTNAME  "printserver"
-#define OTA_PASSWORD  ""     // 留空=不设密码；设了以后 Arduino IDE 与网页 OTA 都要输入
+#define OTA_PASSWORD  ""     // 手工网页升级可选二次校验；IDE 调试升级必须设置非空密码
+#define OTA_IDE_ENABLED 0    // 商用品关闭 Arduino IDE 网络刷机；仅开发调试显式开启
 #define OTA_PORT      3232
 
 // --- 看门狗 ---
@@ -174,7 +175,7 @@
 #define AUTH_ENABLED             1
 #define AUTH_DEFAULT_USER        "admin"
 #define AUTH_DEFAULT_PASS        "admin"   // 出厂默认，登录后强制要求修改
-#define AUTH_PASS_MIN_LEN        4
+#define AUTH_PASS_MIN_LEN        8
 #define AUTH_PASS_MAX_LEN        32
 #define AUTH_TOKEN_BYTES         16        // 会话令牌长度 -> 32 个 hex 字符
 #define AUTH_SESSION_TIMEOUT_MS  (2 * 3600 * 1000UL)  // 多久无操作算过期

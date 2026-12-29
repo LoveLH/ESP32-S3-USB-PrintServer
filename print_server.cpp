@@ -1,5 +1,6 @@
 #include "print_server.h"
 #include "print_policy.h"
+#include "ota_gate.h"
 // v2.6.3：优雅关闭 TCP 连接需要 shutdown(SHUT_WR)。NetworkClient 没暴露 shutdown()，
 // 但 fd() 是 public 的，直接对底层 socket 调用 lwIP 即可。
 #include <lwip/sockets.h>
@@ -112,21 +113,18 @@ String PrintServer::resetMsg() {
 // ---------------------------------------------------------------
 uint32_t PrintServer::_enqueue(JobQueue::Owner owner,const char* peer) {
   portENTER_CRITICAL(&_chanMux);
-  extern volatile bool g_otaBusy;
   uint32_t id = _networkReady.load() && !g_otaBusy ? _jobs.enqueue(owner,peer,millis()) : 0;
   portEXIT_CRITICAL(&_chanMux);
   return id;
 }
 bool PrintServer::_acquire(uint32_t id, JobQueue::Owner owner) {
   portENTER_CRITICAL(&_chanMux);
-  extern volatile bool g_otaBusy;
   bool ok = _networkReady.load() && !_admissionPaused.load() && !g_otaBusy && _jobs.acquire(id,owner);
   portEXIT_CRITICAL(&_chanMux);
   return ok;
 }
 bool PrintServer::_exclusive(JobQueue::Owner owner,const char* peer) {
   portENTER_CRITICAL(&_chanMux);
-  extern volatile bool g_otaBusy;
   bool ok = !g_otaBusy && (owner==JobQueue::MAINTENANCE || (_networkReady.load() && !_admissionPaused.load())) && _jobs.exclusive(owner,peer,millis());
   portEXIT_CRITICAL(&_chanMux); return ok;
 }
@@ -140,7 +138,18 @@ JobQueue::Snapshot PrintServer::queueSnapshot() {
   portENTER_CRITICAL(&_chanMux); auto snap=_jobs.snapshot(); portEXIT_CRITICAL(&_chanMux); return snap;
 }
 bool PrintServer::channelBusy() {
-  portENTER_CRITICAL(&_chanMux); bool busy=_jobs.busy(); portEXIT_CRITICAL(&_chanMux); return busy;
+  portENTER_CRITICAL(&_chanMux); bool busy=_jobs.busy() || g_otaBusy.load(); portEXIT_CRITICAL(&_chanMux); return busy;
+}
+bool PrintServer::reserveOta() {
+  // Use same lock as all admissions. No window for a competing RAW/IPP or USB/IP job.
+  portENTER_CRITICAL(&_chanMux);
+  bool ok=!g_otaBusy.load() && !_jobs.busy();
+  if(ok) { otaPrepareReservation(); g_otaBusy.store(true); }
+  portEXIT_CRITICAL(&_chanMux);
+  return ok;
+}
+void PrintServer::releaseOta() {
+  portENTER_CRITICAL(&_chanMux); g_otaBusy.store(false); portEXIT_CRITICAL(&_chanMux);
 }
 bool PrintServer::isQueued(uint32_t id) {
   portENTER_CRITICAL(&_chanMux); bool ok=_jobs.contains(id); portEXIT_CRITICAL(&_chanMux); return ok;
@@ -177,7 +186,6 @@ bool PrintServer::beginUsbIpSession() { return _exclusive(JobQueue::USBIP,"usbip
 void PrintServer::endUsbIpSession() { _release(JobQueue::USBIP); }
 
 void PrintServer::_runPendingOps() {
-  extern volatile bool g_otaBusy;
   if(g_otaBusy) return;
   bool doTest=false, doReset=false;
   if (_opLock && xSemaphoreTake(_opLock,pdMS_TO_TICKS(20))==pdTRUE) {

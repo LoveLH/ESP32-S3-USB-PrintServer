@@ -28,6 +28,8 @@
 #include <esp_task_wdt.h>
 #include <Preferences.h>   // 由 wifi_manager.h 间接使用；主文件显式包含以确保 arduino-cli 将其加入链接
 #include <WebServer.h>     // 由 web_ui.h 间接使用；显式包含以确保 arduino-cli 发现
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <Update.h>        // 由 web_ui.h / ArduinoOTA 间接使用；显式包含以确保发现
 
 #include "config.h"
@@ -39,6 +41,7 @@
 #include "ipp_server.h"
 #include "airprint_mdns.h"
 #include "usbip_server.h"
+#include "ota_gate.h"
 
 // --- 全局对象 ---
 UsbPrinter   usbPrinter;
@@ -52,21 +55,7 @@ UsbIpServer  usbipSvr(usbPrinter,printSvr);
 TaskHandle_t usbTaskHandle = NULL;
 // --- 打印服务后台任务（v2.5.0：不再跑在 loop() 里）---
 
-// ⚠️ v2.6.6：OTA 期间的总开关。
-// 写 flash（Update.begin 擦除整个 app 分区 + Update.write 逐块写入）期间，
-// flash cache 会被短暂禁用，此时**任何从 flash 取指令的代码执行都会 panic**
-// （Cache disabled but cached memory region accessed）。
-// USB 驱动的代码就在 flash 上 —— 只要 USB 任务在这一刻跑一下就是一次 panic，
-// 表现为：固件上传完成 → 设备立刻重启 → 分区写了一半 → bootloader 回退到
-// 旧分区 → 版本号没变、OTA 永远失败。
-//
-// 所以 OTA 期间必须做到三件事：
-//   ① 挂起 USB Host 任务（不碰 USB 控制器）
-//   ② 断开打印机设备（让 IDF 内部的 usbHostTask 也无事可做）
-//   ③ 打印任务**不要挂起**（它订阅了 WDT，挂起就无法喂狗 → 60 秒后 WDT panic），
-//      改成"暂停业务 + 主动取消 WDT 订阅"。
-volatile bool g_otaBusy = false;
-
+// OTA gate lives in ota_gate.cpp; print and USB tasks park cooperatively.
 TaskHandle_t printTaskHandle = NULL;
 
 // --- 服务启动标记（配网后才连上 WiFi 的场景需要补启动）---
@@ -79,6 +68,7 @@ static bool lastNetworkReady=false;
 void usbHostTask(void* param) {
   Serial.println("[Task] USB Host 任务已启动");
   while (true) {
+    if (otaUsbPausePoint(usbPrinter)) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
     usbPrinter.task();
     vTaskDelay(pdMS_TO_TICKS(1));   // task() 内部已有 5ms 节奏，这里只做让出
   }
@@ -102,10 +92,12 @@ void printTask(void* param) {
         esp_task_wdt_delete(NULL);
         subscribed = false;
       }
+      otaPrintPauseAcknowledged(true);
       vTaskDelay(pdMS_TO_TICKS(20));
       continue;
     }
 
+    otaPrintPauseAcknowledged(false);
     // 看门狗可能还没初始化（本任务在 setup 里创建），成功了才算订阅上
     if (!subscribed) {
       if (esp_task_wdt_add(NULL) == ESP_OK) subscribed = true;
@@ -187,7 +179,7 @@ void setupMDNS() {
 
 // --- OTA ---
 void setupOTA() {
-  if (otaStarted) return;
+  if (otaStarted || !OTA_IDE_ENABLED || strlen(OTA_PASSWORD)==0) return;
 
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPort(OTA_PORT);
@@ -403,7 +395,8 @@ void loop() {
   // 打印服务已独立成任务，打印过程可能阻塞，绝不能再放回 loop()
   webUI.task();
 
-  if (otaStarted) ArduinoOTA.handle();
+  // Optional legacy development-only path. It is deliberately off in customer firmware.
+  if (otaStarted && !webUI.otaOperationBusy() && !printSvr.channelBusy()) ArduinoOTA.handle();
 
   // WiFi 重新连上后，mDNS 和 :9100 监听有时会跟着失效 —— 重建一次。
   // 典型症状是"能 ping 通板子，但电脑上的打印机显示离线/发不出去"。
@@ -452,7 +445,7 @@ void loop() {
       Serial.printf("[SYS] 警告：可用内存低于 %uKB（%u 字节）\n",
                     (unsigned)HEAP_GUARD_MIN_KB, (unsigned)ESP.getFreeHeap());
     } else if (millis() - lowHeapSince > (unsigned long)HEAP_GUARD_HOLD_MS &&
-               !printSvr.getCurrentJob().active) {
+               !printSvr.channelBusy() && !webUI.otaOperationBusy()) {
       Serial.printf("[SYS] 内存持续过低超过 %lus，自动重启以避免耗尽卡死\n",
                     (unsigned long)(HEAP_GUARD_HOLD_MS / 1000));
       delay(200);

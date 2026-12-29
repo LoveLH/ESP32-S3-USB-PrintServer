@@ -10,6 +10,7 @@
 #include "print_server.h"
 #include "config.h"
 #include "crashlog.h"
+#include "object_ota.h"
 
 class WebUI {
 public:
@@ -17,6 +18,7 @@ public:
 
   void begin();
   void task();
+  bool otaOperationBusy();
 
 private:
   WebServer     _server;
@@ -26,7 +28,14 @@ private:
   Auth          _auth;
 
   bool   _otaRejected;
+  bool   _otaFileSeen=false, _otaFileComplete=false, _manualOtaOwnsGate=false;
   String _otaError;
+  ObjectOta _objectOta;
+  void _handleObjectOtaStatus();
+  void _handleObjectOtaCheck();
+  void _handleObjectOtaInstall();
+  bool _allowDuringUpgrade();
+  void _finishManualOta();
 
   // --- 鉴权辅助 ---
   String _reqToken();          // 从 Cookie / Authorization 里取会话令牌

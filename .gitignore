@@ -26,3 +26,10 @@ desktop.ini
 # ==== 本地调试 / 日志 ====
 *.log
 __pycache__/
+
+# Optional object-store OTA vendor configuration; signing private key must stay offline.
+ota_channel_local.h
+ota-signing-private*.pem
+
+# UI smoke-test render artifacts
+ui-preview/

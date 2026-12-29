@@ -3,51 +3,7 @@
 #include "crashlog.h"
 #include "esp_task_wdt.h"
 
-// 任务句柄与 OTA 总开关（定义在 .ino 里）。
-//
-// ⚠️ v2.6.6：写 flash 期间必须把**所有碰 USB 的东西**都停掉。
-// 原因：Update.begin() 会擦除整个 app 分区（1.9MB），Update.write() 逐块写入，
-// 这段时间 flash cache 被禁用 —— 此时任何"从 flash 取指令"的代码执行都会 panic
-// （Cache disabled but cached memory region accessed）。USB 驱动的代码就在 flash 上。
-// 实测症状：固件上传完全部成功 → 设备立刻重启 → 分区写了一半 →
-// bootloader 回退到旧分区 → **版本号纹丝不动**，OTA 永远失败。
-//
-// 三件事缺一不可：
-//   ① g_otaBusy = true  → 打印任务暂停业务并**取消 WDT 订阅**（它订阅了 WDT，
-//      挂起它就没人喂狗，超过 60 秒照样 WDT panic —— 所以不能挂起它）
-//   ② 挂起 usbTaskHandle → 我们的 USB Host 任务不碰 USB 控制器
-//   ③ 断开打印机设备 → 让 IDF 内部的 usbHostTask 也无事可做
-extern TaskHandle_t usbTaskHandle;
-extern volatile bool g_otaBusy;
-// 全局 UsbPrinter 对象（定义在 .ino 里）
-extern UsbPrinter usbPrinter;
-static bool s_usbTaskSuspended = false;
-
-static void otaSuspendPrintTask() {
-  // ① 通知打印任务：暂停业务 + 取消 WDT 订阅（不要挂起它！）
-  g_otaBusy = true;
-
-  // ② 挂起 USB Host 任务（它没订阅 WDT，挂起是安全的）→ 我们的 USB 任务不碰 USB 控制器。
-  //
-  // ⚠️ v2.6.8：**不再断开打印机设备**。
-  //    v2.6.6/2.6.7 为了让 IDF 内部 usbHostTask 也闲下来，会先断开打印机 ——
-  //    副作用是**设备重启后打印机不再自动重新枚举**（实测 1390 升级后
-  //    usb.attached=false，得靠人拔插 USB 线）。
-  //    实测证明：只要打印机状态正常（不卡在半截作业上），写 flash 期间
-  //    挂起我们自己的 USB 任务就够了，OTA 本来就是概率性成功（HP 撞了 4 次才成，
-  //    1390 两次都成）—— 不需要靠断开来提高成功率。
-  if (usbTaskHandle != NULL && usbTaskHandle != xTaskGetCurrentTaskHandle()) {
-    vTaskSuspend(usbTaskHandle);
-    s_usbTaskSuspended = true;
-  }
-}
-static void otaResumePrintTask() {
-  if (s_usbTaskSuspended && usbTaskHandle != NULL) {
-    vTaskResume(usbTaskHandle);
-    s_usbTaskSuspended = false;
-  }
-  g_otaBusy = false;
-}
+#include "ota_gate.h"
 
 static String hex4(uint16_t v) { char b[8]; snprintf(b, sizeof(b), "%04X", v); return String(b); }
 static String hex2(uint8_t v)  { char b[4]; snprintf(b, sizeof(b), "%02X", v); return String(b); }
@@ -69,7 +25,7 @@ String WebUI::_jsonEscape(const String& s) {
 
 WebUI::WebUI(WiFiManager& wifi, UsbPrinter& printer, PrintServer& printSvr)
   : _server(WEB_SERVER_PORT), _wifi(wifi), _printer(printer), _printSvr(printSvr),
-    _otaRejected(false) {}
+    _otaRejected(false), _objectOta(printSvr, printer, wifi) {}
 
 // ===============================================================
 //  鉴权
@@ -187,6 +143,9 @@ void WebUI::begin() {
   _server.on("/api/ota",              HTTP_POST,
              [this]() { _handleOta(); },
              [this]() { _handleOtaUpload(); });
+  _server.on("/api/ota/status", HTTP_GET, [this]() { _handleObjectOtaStatus(); });
+  _server.on("/api/ota/check", HTTP_POST, [this]() { _handleObjectOtaCheck(); });
+  _server.on("/api/ota/install", HTTP_POST, [this]() { _handleObjectOtaInstall(); });
   _server.on("/api/debug",            HTTP_GET,  [this]() { _handleDebug(); });
   _server.onNotFound([this]() { _handleNotFound(); });
 
@@ -196,6 +155,14 @@ void WebUI::begin() {
 
 void WebUI::task() {
   _server.handleClient();
+  // Arduino ESP32 WebServer 3.3.10 parses multipart and executes the final
+  // request handler within one handleClient() call. If parsing failed after
+  // upload callbacks, there is no later request handler; release this request.
+  if(_otaFileSeen || _otaRejected || _manualOtaOwnsGate) {
+    if(_manualOtaOwnsGate) Update.abort();
+    _finishManualOta();
+    _otaFileSeen=false; _otaFileComplete=false; _otaRejected=false; _otaError="";
+  }
   _auth.task();
 }
 
@@ -322,6 +289,7 @@ void WebUI::_handleChangePass() {
 void WebUI::_handleFactoryReset() {
   // 恢复出厂允许在"还没改默认密码"时也执行（本身就是兜底手段）
   if (!_requireAuth(true)) return;
+  if (!_allowDuringUpgrade()) return;
   _server.send(200, "application/json", "{\"success\":true}");
   delay(300);
   _wifi.clearCredentials();
@@ -482,7 +450,7 @@ void WebUI::_handleWifiScan() {
   // 配网场景（出厂默认密码）也必须能扫描，否则新设备根本配不了网
   if (!_requireAuth(true)) return;
   bool start = _server.hasArg("start") && _server.arg("start") == "1";
-  if(start && _printSvr.channelBusy()) {
+  if(start && (_printSvr.channelBusy() || otaOperationBusy())) {
     _server.send(409,"application/json; charset=utf-8",
       "{\"busy\":true,\"scanning\":false,\"err\":true,\"list\":[]}");
     return;
@@ -493,7 +461,7 @@ void WebUI::_handleWifiScan() {
 void WebUI::_handleWifiConnect() {
   // 配网是最基础的功能，出厂默认密码状态下也允许（否则新设备根本连不上网）
   if (!_requireAuth(true)) return;
-  if(_printSvr.channelBusy()) {
+  if(_printSvr.channelBusy() || otaOperationBusy()) {
     _server.send(409,"application/json; charset=utf-8",
       "{\"success\":false,\"error\":\"有打印任务或USB接管，请等空闲再换网络\"}");
     return;
@@ -525,6 +493,7 @@ void WebUI::_handleWifiConnectState() {
 
 void WebUI::_handleRestart() {
   if (!_requireAuth()) return;
+  if (!_allowDuringUpgrade()) return;
   _server.send(200, "application/json", "{\"success\":true}");
   delay(300);
   ESP.restart();
@@ -532,6 +501,7 @@ void WebUI::_handleRestart() {
 
 void WebUI::_handlePrinterReset() {
   if (!_requireAuth()) return;
+  if (!_allowDuringUpgrade()) return;
   // 软复位要走控制传输，打印机不应答时能阻塞几十秒 —— 交给打印任务去做，
   // 网页立刻返回，前端轮询 ops.usbReset 看结果。
   _printSvr.requestPrinterReset();
@@ -540,6 +510,7 @@ void WebUI::_handlePrinterReset() {
 
 void WebUI::_handleTestPage() {
   if (!_requireAuth()) return;
+  if (!_allowDuringUpgrade()) return;
   _printSvr.requestTestPage();
   _server.send(200, "application/json; charset=utf-8", "{\"success\":true,\"pending\":true}");
 }
@@ -557,649 +528,705 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0b1220">
-<title>WiFi 打印服务器</title>
+<meta name="theme-color" content="#152942">
+<title>PrintServer · 无线打印管理</title>
 <style>
 :root{
-  --bg:#0b1220;--card:#141c2e;--card2:#1b2537;--line:#26314a;--tx:#e6ecf7;--tx2:#93a2bd;--tx3:#68788f;
-  --ok:#34d399;--okb:#0d3b31;--warn:#fbbf24;--warnb:#412f0a;--err:#f87171;--errb:#48181a;
-  --acc:#4f8cff;--acc2:#2f6ae0;
+  color-scheme:light;--bg:#f3f6fa;--card:#fff;--card2:#f5f8fb;--line:#dce4ec;--tx:#172c43;--tx2:#40566d;--tx3:#536b83;
+  --acc:#146d86;--acc2:#105a70;--ok:#116b4b;--okb:#e9f8f0;--warn:#83530d;--warnb:#fff4d8;
+  --err:#aa303c;--errb:#fff0f1;--blue:#155d9a;--blueb:#e8f1ff;--shadow:0 2px 10px rgba(20,40,64,.045);
 }
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  background:var(--bg);color:var(--tx);min-height:100vh;-webkit-font-smoothing:antialiased;line-height:1.5}
-.wrap{max-width:1080px;margin:0 auto;padding:10px 14px 48px}
-header.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 2px 12px}
-.brand{display:flex;align-items:center;gap:11px;min-width:0}
-.ico{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,var(--acc),#7c3aed);
-  display:flex;align-items:center;justify-content:center;font-size:19px;flex:none}
-.brand .t{font-size:1.02rem;font-weight:650;letter-spacing:.3px;white-space:nowrap}
-.brand .s{font-size:.74rem;color:var(--tx3);margin-top:1px;overflow:hidden;text-overflow:ellipsis}
-.chip{font-size:.72rem;color:var(--tx2);background:var(--card2);border:1px solid var(--line);
-  padding:4px 10px;border-radius:999px;white-space:nowrap}
-nav.tabs{display:flex;gap:4px;overflow-x:auto;padding:6px 0 10px;border-bottom:1px solid var(--line);margin-bottom:14px}
-.tab{flex:none;background:transparent;border:none;color:var(--tx3);font-size:.86rem;font-weight:600;
-  padding:8px 14px;border-radius:9px;cursor:pointer;transition:.15s;white-space:nowrap;font-family:inherit}
-.tab:hover{color:var(--tx2);background:var(--card)}
-.tab.active{color:#fff;background:var(--acc)}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.58 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;color:var(--tx);background:var(--bg);-webkit-font-smoothing:antialiased}
+h1,h2,h3,p{margin:0}button,input,select{font:inherit}
+button,input,select,summary,a{-webkit-tap-highlight-color:transparent}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid #72c5df;outline-offset:2px}
+.shell{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:100vh;max-width:1640px;margin:auto}
+.sidebar{background:#152942;color:#dce7f4;padding:26px 16px;display:flex;flex-direction:column;gap:28px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:10px;min-width:0;padding:0 7px}
+.brandmark{display:grid;place-items:center;background:#216783;color:#fff;border-radius:11px;width:40px;height:40px;flex:none}
+.brandmark svg{width:25px;height:25px}
+.brand strong{font-size:18px;letter-spacing:-.5px;display:block;line-height:1.35}
+.brand small{font-size:12px;color:#b1c6dc;display:block}
+.nav-label{color:#a4bbd4;font-size:12px;margin:0 10px 9px;letter-spacing:.08em}
+.tabs{display:flex;flex-direction:column;gap:4px}
+.tab{border:0;background:none;color:#c3d2e4;text-align:left;padding:11px 12px;border-radius:9px;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:11px;font-weight:600;white-space:nowrap}
+.tab svg{height:20px;width:20px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+.tab:hover{background:#263f59;color:white}
+.tab.active{background:#246780;color:white}
+.sidefoot{margin-top:auto;padding:13px 10px;border-top:1px solid #34506b;color:#b1c6dc;font-size:12px}
+main.wrap{padding:24px 30px 32px;min-width:0}
+header.top{display:flex;align-items:center;justify-content:space-between;gap:14px;border-bottom:1px solid var(--line);padding-bottom:18px;margin-bottom:24px}
+.eyebrow{font-size:12px;letter-spacing:.07em;color:var(--tx3);font-weight:650}
+h1{font-size:28px;line-height:1.4;letter-spacing:-.025em;margin-top:2px}
+#topSub{font-size:13px;color:var(--tx3);overflow-wrap:anywhere}
+.top-right{display:flex;gap:8px;align-items:center;flex:none}
+.chip{font-size:12px;color:var(--tx2);background:white;border:1px solid var(--line);padding:5px 9px;border-radius:7px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.live-indicator{font-size:12px;font-weight:650;color:var(--tx2);white-space:nowrap}
+.live-indicator:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#8d9cae;margin-right:6px}
+.live-indicator.good:before{background:#249a74}.live-indicator.bad:before{background:#c13e4b}
 .panel{display:none}.panel.on{display:block}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:13px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:15px 17px}
-.card h2{font-size:.74rem;text-transform:uppercase;letter-spacing:.08em;color:var(--tx3);margin-bottom:11px;font-weight:700}
-.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0;border-bottom:1px solid var(--line)}
-.row:last-child{border-bottom:none}
-.k{color:var(--tx2);font-size:.83rem;white-space:nowrap}
-.v{font-weight:550;font-size:.83rem;text-align:right;word-break:break-all}
-.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.73rem;font-weight:650}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.grid + .grid,.section-gap{margin-top:16px}
+.card{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:var(--shadow)}
+.card h2{font-size:16px;color:var(--tx);font-weight:700;margin-bottom:14px;line-height:1.5}
+.card h3{font-size:14px;font-weight:650;margin:0 0 8px}
+.subhead{font-size:13px;color:var(--tx3);margin:-9px 0 14px}
+.card-title{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:13px}
+.card-title h2{margin:0}.card-title .badge{flex:none}
+.hero{min-width:0;background:#193b55;color:#fff;border-radius:16px;padding:23px 24px;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:18px;box-shadow:var(--shadow)}
+.hero-eyebrow{color:#b8d7e9;font-size:12px;font-weight:600;letter-spacing:.08em}
+.hero h2{font-size:28px;line-height:1.4;margin:5px 0 7px;overflow-wrap:anywhere}
+.hero p{color:#d5e7f0;font-size:14px;max-width:650px}
+.hero .btn{background:#e9f5f9;color:#18485b;border-color:transparent}
+.hero .btn-ghost{background:transparent;color:#fff;border:1px solid #7598ac}
+.hero-actions{display:flex;flex-direction:column;gap:8px;min-width:140px}
+.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.metric{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 17px;min-width:0;box-shadow:var(--shadow)}
+.metric label{font-size:12px;font-weight:650;color:var(--tx3);display:block;margin-bottom:8px}
+.metric .metric-value{font-size:20px;font-weight:700;line-height:1.45;overflow-wrap:anywhere}
+.metric small{display:block;font-size:12px;color:var(--tx3);margin-top:3px;overflow-wrap:anywhere}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid #e9eef3}
+.row:last-child{border:0;padding-bottom:2px}
+.k{color:var(--tx2);font-size:13px;flex-shrink:0;max-width:50%}
+.v{font-weight:600;font-size:13px;text-align:right;overflow-wrap:anywhere;min-width:0}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:6px;font-size:12px;font-weight:650;white-space:normal;line-height:1.5}
+.badge:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
 .b-green{background:var(--okb);color:var(--ok)}.b-red{background:var(--errb);color:var(--err)}
-.b-yellow{background:var(--warnb);color:var(--warn)}.b-gray{background:var(--card2);color:var(--tx2)}
-.b-blue{background:#12335e;color:#93c5fd}
-.btn{padding:9px 15px;border:none;border-radius:9px;font-size:.85rem;font-weight:600;cursor:pointer;
-  transition:.16s;font-family:inherit;background:var(--card2);color:var(--tx)}
-.btn:hover{opacity:.86}
-.btn-primary{background:var(--acc);color:#fff}.btn-primary:hover{background:var(--acc2)}
-.btn-danger{background:var(--errb);color:var(--err);border:1px solid #7f2b2b}
-.btn-ghost{background:transparent;border:1px solid var(--line);color:var(--tx2)}
-.btn-sm{padding:7px 12px;font-size:.8rem}
-.btn:disabled{opacity:.45;cursor:not-allowed}
-.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
-select,input[type=text],input[type=password],input[type=file]{width:100%;padding:9px 11px;margin-bottom:9px;
-  background:#0f1729;border:1px solid var(--line);border-radius:9px;color:var(--tx);font-size:.88rem;font-family:inherit}
-select:focus,input:focus{outline:none;border-color:var(--acc)}
-input::placeholder{color:#54637a}
-.bar{height:6px;background:var(--card2);border-radius:3px;overflow:hidden;margin-top:10px}
-.fill{height:100%;background:var(--acc);width:0;transition:width .25s}
-.hint{color:var(--tx3);font-size:.77rem;line-height:1.65;margin-top:9px}
-.hint b{color:var(--tx2)}
-.banner{display:flex;gap:10px;align-items:flex-start;padding:11px 14px;border-radius:11px;
-  font-size:.83rem;margin-bottom:13px;line-height:1.6}
-.banner.warn{background:var(--warnb);border:1px solid #7a5a12;color:#fde68a}
-.banner.err{background:var(--errb);border:1px solid #7f2b2b;color:#fecaca}
-.banner.ok{background:var(--okb);border:1px solid #166e56;color:#a7f3d0}
-.box-none{display:none}
-ol{margin:0;padding-left:19px;color:var(--tx2);font-size:.8rem;line-height:1.85}
-ol b{color:var(--tx)}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:18px}
-@media(max-width:640px){.two{grid-template-columns:1fr}.brand .t{font-size:.95rem}}
-.pulse{animation:pu 1.4s infinite}@keyframes pu{0%,100%{opacity:1}50%{opacity:.42}}
-.mask{position:fixed;inset:0;background:rgba(6,10,20,.86);backdrop-filter:blur(4px);
-  display:flex;align-items:center;justify-content:center;padding:20px;z-index:50}
-.login{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px 22px;width:100%;max-width:372px}
-.login h2{font-size:1.05rem;margin-bottom:6px}
-#toast{position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:80;display:flex;
-  flex-direction:column;gap:8px;align-items:center;pointer-events:none}
-.tst{background:#1e2a42;border:1px solid var(--line);color:var(--tx);padding:9px 16px;border-radius:10px;
-  font-size:.82rem;box-shadow:0 8px 26px rgba(0,0,0,.45);animation:fade 2.6s forwards}
-.tst.ok{border-color:#166e56;color:#a7f3d0}.tst.err{border-color:#7f2b2b;color:#fecaca}
-@keyframes fade{0%{opacity:0;transform:translateY(8px)}12%{opacity:1;transform:none}
-  82%{opacity:1}100%{opacity:0;transform:translateY(6px)}}
-.foot{text-align:center;color:#3c4a63;font-size:.72rem;margin-top:22px}
-code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color:#93c5fd}
+.b-yellow{background:var(--warnb);color:var(--warn)}.b-gray{background:#edf2f7;color:var(--tx3)}.b-blue{background:var(--blueb);color:var(--blue)}
+.btn{min-height:42px;padding:9px 15px;border:1px solid var(--line);border-radius:8px;font-size:14px;font-weight:650;cursor:pointer;background:var(--card2);color:var(--tx2);line-height:1.4}
+.btn:hover:not(:disabled){background:#e8eff5}
+.btn-primary{background:var(--acc);border-color:var(--acc);color:white}.btn-primary:hover:not(:disabled){background:var(--acc2)}
+.btn-danger{background:#fff;border-color:#e7b6bc;color:var(--err)}.btn-danger:hover:not(:disabled){background:var(--errb)}
+.btn-ghost{background:transparent}.btn-sm{min-height:40px;padding:7px 12px;font-size:13px}
+.btn:disabled{opacity:.52;cursor:not-allowed}
+.btns{display:flex;flex-wrap:wrap;gap:9px;margin-top:14px}
+label.field{display:block;font-size:13px;font-weight:650;color:var(--tx2);margin:13px 0 5px}
+select,input[type=text],input[type=password],input[type=file]{width:100%;min-height:44px;padding:10px 12px;background:white;border:1px solid #c7d4df;border-radius:8px;color:var(--tx);font-size:16px}
+input[type=file]{font-size:14px;max-width:100%}
+input::placeholder{color:#71869b}
+.bar{height:8px;background:#e8eef4;border-radius:5px;overflow:hidden;margin-top:12px}
+.fill{height:100%;border-radius:5px;background:var(--acc);width:0;transition:width .25s}
+.hint{color:var(--tx3);font-size:13px;line-height:1.65;margin-top:12px;overflow-wrap:anywhere}
+.hint b{color:var(--tx2)}.hint.err{color:var(--err)}.hint.ok{color:var(--ok)}
+.banner{display:flex;align-items:center;justify-content:space-between;gap:13px;padding:13px 15px;border-radius:10px;font-size:13px;line-height:1.65;margin-bottom:14px}
+.banner.warn{background:var(--warnb);border:1px solid #efd79a;color:var(--warn)}
+.banner.err{background:var(--errb);border:1px solid #edbec4;color:var(--err)}
+.banner.ok{background:var(--okb);border:1px solid #b9e2cf;color:var(--ok)}
+.b-title{display:block;font-weight:750;margin-bottom:2px}
+[hidden]{display:none!important}
+ol{margin:0;padding-left:21px;color:var(--tx2);font-size:14px;line-height:1.82}li+li{margin-top:5px}ol b{color:var(--tx)}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.details{margin-top:15px;border-top:1px solid var(--line);padding-top:12px}
+summary{font-size:13px;color:var(--acc2);font-weight:650;cursor:pointer;min-height:32px;padding:4px 0}
+.details[open] summary{margin-bottom:7px}
+.queue-list{border-top:1px solid var(--line);margin-top:8px}
+.queue-list .row{gap:8px}.queue-label{min-width:0;overflow-wrap:anywhere;flex:1}.queue-label strong{font-size:13px;display:block}.queue-label small{color:var(--tx3);font-size:12px}
+.empty{min-height:58px;display:flex;align-items:center;justify-content:center;text-align:center;color:var(--tx3);font-size:13px}
+.setup-steps{display:grid;gap:10px;margin-top:13px}
+.step{display:flex;align-items:center;gap:13px;padding:13px;border:1px solid var(--line);border-radius:10px}
+.step > b{flex:none;border-radius:50%;background:var(--blueb);color:var(--blue);width:28px;height:28px;display:grid;place-items:center;font-size:13px}
+.step .steptext{flex:1;min-width:0}.step strong{display:block;font-size:14px}.step small{color:var(--tx3);font-size:12px}
+.step .btn{flex:none}
+.mask{position:fixed;inset:0;background:#152942;display:flex;align-items:center;justify-content:center;padding:20px;z-index:50;overflow:auto}
+.login{background:white;border:1px solid var(--line);border-radius:17px;padding:27px;width:100%;max-width:390px;margin:auto;box-shadow:0 18px 60px #071e37}
+.login .brandmark{margin-bottom:17px}.login h2{font-size:23px}.login .btns .btn{width:100%}
+.login-foot{border-top:1px solid var(--line);margin-top:19px;padding-top:14px}
+#toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(20px + env(safe-area-inset-bottom));z-index:80;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none;width:min(92%,480px)}
+.tst{background:#203c53;border:1px solid #46647d;color:white;padding:12px 17px;border-radius:10px;font-size:14px;box-shadow:0 8px 26px #16314d33;max-width:100%;overflow-wrap:anywhere;text-align:center}
+.tst.ok{background:#145f4b}.tst.err{background:#9c2f38}
+.foot{text-align:center;color:var(--tx3);font-size:12px;margin-top:24px}
+code{display:inline-block;background:#edf3f7;padding:3px 6px;border-radius:5px;font-size:13px;color:#15556d;overflow-wrap:anywhere}
+@media(min-width:1280px){main.wrap{padding:28px 40px 36px}}
+@media(max-width:1100px){.shell{grid-template-columns:190px minmax(0,1fr)}main.wrap{padding:22px 24px 30px}.card{padding:17px}}
+@media(max-width:820px){
+ .shell{display:block}.sidebar{position:static;height:auto;padding:14px 15px 0;gap:15px}.brand{padding:0}.brandmark{width:36px;height:36px}.brandmark svg{width:22px;height:22px}
+ .brand strong{font-size:17px}.brand small{font-size:11px}.nav-label,.sidefoot{display:none}.tabs{flex-direction:row;gap:6px;overflow:auto;scrollbar-width:thin;padding:0 0 9px}
+ .tab{padding:8px 11px;font-size:13px;flex:1;justify-content:center}.tab svg{width:17px;height:17px}
+ main.wrap{padding:18px 16px 28px}header.top{margin-bottom:16px;padding-bottom:13px}h1{font-size:24px}.hero h2{font-size:24px}
+}
+@media(max-width:620px){
+ .grid,.two{grid-template-columns:1fr;gap:12px}.card{padding:16px}.hero{padding:19px;display:block}.hero-actions{margin-top:16px;flex-direction:row;min-width:0;flex-wrap:wrap}.hero-actions .btn{flex:1}
+ .metric{padding:11px 10px}.metrics{gap:7px}.metric .metric-value{font-size:16px}.metric label,.metric small{font-size:11px}.banner{align-items:flex-start;flex-direction:column}
+ .top-right{gap:6px}#topFw{display:none}.live-indicator{font-size:11px}.tab svg{display:none}.tabs{gap:3px}.tab{font-size:12px;flex:1 1 auto;min-width:0;padding:8px 5px}.step{gap:8px;flex-wrap:wrap}.step .btn{margin-left:36px}
+}
+@media(max-width:350px){main.wrap{padding-left:12px;padding-right:12px}.tab{font-size:11px;padding-left:4px;padding-right:4px}.metrics{grid-template-columns:1fr}.metric label{margin-bottom:2px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header class="top">
+<div class="shell" id="app" inert aria-hidden="true">
+  <aside class="sidebar">
     <div class="brand">
-      <div class="ico">&#x1F5A8;</div>
-      <div>
-        <div class="t">WiFi 打印服务器</div>
-        <div class="s" id="topSub">正在读取状态…</div>
-      </div>
+      <div class="brandmark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M6 8V3h12v5M6 17H3V9h18v8h-3M6 14h12v7H6z"/><path d="M17.5 11h.1"/></svg></div>
+      <div><strong>PrintServer</strong><small>无线打印管理</small></div>
     </div>
-    <div style="display:flex;gap:8px;align-items:center">
-      <span class="chip" id="topFw">—</span>
-      <button class="btn btn-ghost btn-sm box-none" id="btnLogout" onclick="doLogout()">退出</button>
+    <div>
+      <div class="nav-label">设备管理</div>
+      <nav class="tabs" aria-label="主导航">
+        <button class="tab active" id="tab-ov" aria-controls="pnl-ov" aria-current="page" onclick="tab('ov')"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>设备概览</button>
+        <button class="tab" id="tab-pr" aria-controls="pnl-pr" onclick="tab('pr')"><svg viewBox="0 0 24 24"><path d="M6 8V3h12v5M6 17H3V9h18v8h-3M6 14h12v7H6z"/><path d="M17 11h1"/></svg>打印管理</button>
+        <button class="tab" id="tab-net" aria-controls="pnl-net" onclick="tab('net')"><svg viewBox="0 0 24 24"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8 16a6 6 0 0 1 8 0"/><circle cx="12" cy="20" r="1"/></svg>网络设置</button>
+        <button class="tab" id="tab-gd" aria-controls="pnl-gd" onclick="tab('gd')"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 21h8m-4-5v5m-3-11h6m-3-3v6"/></svg>添加打印机</button>
+        <button class="tab" id="tab-sys" aria-controls="pnl-sys" onclick="tab('sys')"><svg viewBox="0 0 24 24"><path d="M12 3 3 7v10l9 4 9-4V7zM3 7l9 4 9-4m-9 4v10"/></svg>系统维护</button>
+      </nav>
     </div>
-  </header>
+    <div class="sidefoot">局域网设备管理<br>USB / Wi-Fi</div>
+  </aside>
+  <main class="wrap">
+    <header class="top">
+      <div style="min-width:0"><div class="eyebrow">设备控制台</div><h1 id="page-title">设备概览</h1><div id="topSub">正在连接设备…</div></div>
+      <div class="top-right"><span class="live-indicator" id="live-indicator" role="status">连接中</span><span class="chip" id="topFw">—</span><button class="btn btn-ghost btn-sm" id="btnLogout" onclick="doLogout()" hidden>退出</button></div>
+    </header>
+    <div class="banner err" id="linkStale" role="status" hidden><div><b class="b-title">暂时无法读取设备状态</b>请确认电源、网络连接。下方显示上一次读取的数据，操作已暂停，网页将自动重试。</div><button class="btn btn-sm" onclick="runPoll()">重新连接</button></div>
+    <div class="banner warn" id="needChange" hidden><div><b class="b-title">请先设置管理员密码</b>当前使用出厂密码，打印管理与升级操作受限。可以先连接 Wi-Fi，再修改密码。</div><button class="btn btn-sm" onclick="tab('sys');$('pw-old').focus()">修改密码</button></div>
+    <div class="banner err" id="prStall" hidden><div><b class="b-title">打印机需要检查</b><span id="prStallTxt"></span></div><button class="btn btn-sm" onclick="tab('pr')">查看打印机</button></div>
 
-  <div class="banner warn box-none" id="needChange">
-    <span>&#9888;</span>
-    <div><b>正在使用出厂默认密码。</b>出于安全考虑，除「连接 WiFi」和「修改密码」外的所有操作已被锁定。
-    请到 <b>系统 → 修改管理员密码</b> 里先改掉默认口令。</div>
-  </div>
-  <div class="banner err box-none" id="prStall">
-    <span>&#9888;</span>
-    <div id="prStallTxt"></div>
-  </div>
-
-  <nav class="tabs">
-    <button class="tab active" id="tab-ov" onclick="tab('ov')">概览</button>
-    <button class="tab" id="tab-pr" onclick="tab('pr')">打印机</button>
-    <button class="tab" id="tab-net" onclick="tab('net')">网络</button>
-    <button class="tab" id="tab-sys" onclick="tab('sys')">系统</button>
-    <button class="tab" id="tab-gd" onclick="tab('gd')">添加打印机</button>
-  </nav>
-
-  <!-- ========== 概览 ========== -->
-  <div class="panel on" id="pnl-ov">
-    <div class="grid">
-      <div class="card">
-        <h2>打印机</h2>
-        <div class="row"><span class="k">状态</span><span id="p-state" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">1284 端口</span><span id="p-port" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">型号</span><span class="v" id="p-mdl">—</span></div>
-        <div class="row"><span class="k">制造商</span><span class="v" id="p-mfg">—</span></div>
-        <div class="row"><span class="k">命令语言</span><span class="v" id="p-cmd">—</span></div>
+    <section class="panel on" id="pnl-ov" aria-labelledby="tab-ov">
+      <div class="hero">
+        <div><div class="hero-eyebrow">当前设备状态</div><h2 id="hero-title">正在连接设备</h2><p id="hero-desc">等待打印机与网络状态更新。</p></div>
+        <div class="hero-actions"><button class="btn" onclick="tab('gd')">添加打印机</button><button class="btn btn-ghost" onclick="tab('net')">配置网络</button></div>
       </div>
-
-      <div class="card">
-        <h2>当前作业</h2>
-        <div class="row"><span class="k">进行中</span><span id="j-active" class="badge b-gray">空闲</span></div>
-        <div class="row"><span class="k">客户端</span><span class="v" id="j-client">—</span></div>
-        <div class="row"><span class="k">已接收</span><span class="v" id="j-recv">—</span></div>
-        <div class="row"><span class="k">已发往 USB</span><span class="v" id="j-sent">—</span></div>
-        <div class="row"><span class="k">回读已回收</span><span class="v" id="j-ret">—</span></div>
-        <div class="row"><span class="k">速率 / 用时</span><span class="v" id="j-rate">—</span></div>
-        <div class="row"><span class="k">通道</span><span class="v" id="q-owner">—</span></div>
-        <div class="row"><span class="k">收尾阶段</span><span class="v" id="q-finish">—</span></div>
-        <div class="row"><span class="k">等待队列</span><span class="v" id="q-count">0</span></div>
-        <div id="q-items"></div>
-        <div class="hint">Raw :9100 / IPP FIFO &middot; 同一时刻只占用一个 USB 通道；等待客户端必须在线，已发送不代表物理出纸完成。</div>
+      <div class="metrics">
+        <div class="metric"><label>打印机连接</label><div class="metric-value" id="metric-pr">—</div><small id="metric-pr-detail">等待状态</small></div>
+        <div class="metric"><label>Wi-Fi 连接</label><div class="metric-value" id="metric-net">—</div><small id="metric-net-detail">等待状态</small></div>
+        <div class="metric"><label>等待打印作业</label><div class="metric-value" id="metric-queue">—</div><small id="metric-queue-detail">同一时间处理一份任务</small></div>
       </div>
-
-      <div class="card">
-        <h2>统计</h2>
-        <div class="row"><span class="k">累计作业</span><span class="v" id="s-jobs">0</span></div>
-        <div class="row"><span class="k">累计数据量</span><span class="v" id="s-bytes">0 B</span></div>
-        <div class="row"><span class="k">失败作业</span><span class="v" id="s-fail">0</span></div>
-        <div class="row"><span class="k">USB 传输错误</span><span class="v" id="s-txerr">0</span></div>
-        <div class="row"><span class="k">队列满/拒绝连接</span><span class="v" id="s-rej">0</span></div>
-        <div class="row"><span class="k">最近一次</span><span class="v" id="s-last">—</span></div>
-      </div>
-
-      <div class="card">
-        <h2>设备</h2>
-        <div class="row"><span class="k">运行时长</span><span class="v" id="y-up">—</span></div>
-        <div class="row"><span class="k">可用内存</span><span class="v" id="y-heap">—</span></div>
-        <div class="row"><span class="k">可用 PSRAM</span><span class="v" id="y-psram">—</span></div>
-        <div class="row"><span class="k">固件版本</span><span class="v" id="y-fw">—</span></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========== 打印机 ========== -->
-  <div class="panel" id="pnl-pr">
-    <div class="grid">
-      <div class="card">
-        <h2>USB 链路</h2>
-        <div class="row"><span class="k">连接状态</span><span id="u-conn" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">VID : PID</span><span class="v" id="u-vidpid">—</span></div>
-        <div class="row"><span class="k">USB 版本</span><span class="v" id="u-ver">—</span></div>
-        <div class="row"><span class="k">设备地址</span><span class="v" id="u-addr">—</span></div>
-        <div class="row"><span class="k">打印机接口</span><span class="v" id="u-iface">—</span></div>
-        <div class="row"><span class="k">传输协议</span><span class="v" id="u-proto">—</span></div>
-        <div class="row"><span class="k">Bulk OUT</span><span class="v" id="u-epout">—</span></div>
-        <div class="row"><span class="k">Bulk IN</span><span class="v" id="u-epin">—</span></div>
-        <div class="row"><span class="k">IPP-over-USB</span><span id="u-ipp" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">重枚举次数</span><span class="v" id="u-enum">—</span></div>
-        <div class="hint" id="p-raw">—</div>
-      </div>
-
-      <div class="card">
-        <h2>打印机详情</h2>
-        <div class="row"><span class="k">序列号</span><span class="v" id="p-sn">—</span></div>
-        <div class="row"><span class="k">设备类别</span><span class="v" id="p-cls">—</span></div>
-        <div class="row"><span class="k">端口状态</span><span class="v" id="p-status">—</span></div>
-        <div class="row"><span class="k">状态更新</span><span class="v" id="p-age">—</span></div>
-        <div class="hint">打印测试页和软复位都是异步执行：点一下按钮后设备会在空闲时处理，
-          遇到不应答的打印机最多要等 30 秒，期间网页保持可用。</div>
-        <div class="btns">
-          <button class="btn btn-primary btn-sm" id="btn-testpage" onclick="testPage()">打印测试页</button>
-          <button class="btn btn-sm" onclick="prnReset()">软复位打印机</button>
+      <div class="grid">
+        <div class="card">
+          <div class="card-title"><h2>打印机信息</h2><span id="p-state" class="badge b-gray">—</span></div>
+          <div class="row"><span class="k">型号</span><span class="v" id="p-mdl">—</span></div>
+          <div class="row"><span class="k">制造商</span><span class="v" id="p-mfg">—</span></div>
+          <div class="row"><span class="k">打印机反馈</span><span id="p-port" class="badge b-gray">—</span></div>
+          <div class="row"><span class="k">命令语言</span><span class="v" id="p-cmd">—</span></div>
+          <div class="btns"><button class="btn btn-sm" onclick="tab('pr')">打印管理</button></div>
         </div>
-        <div class="hint" id="tp-note" style="display:none">
-          这台打印机是主机型（只认电脑驱动产生的数据流），固件自带的纯文本测试页打不出来，
-          还会把它卡在“正在打印”。已禁用该按钮 —— 请用电脑打印一页来验证链路。
+        <div class="card">
+          <div class="card-title"><h2>打印连接地址</h2><span id="address-mode" class="badge b-gray">—</span></div>
+          <p class="subhead" style="margin-top:0">在同一局域网内，可使用以下 IP 与端口添加打印机。</p>
+          <div class="row"><span class="k">IP 地址</span><span class="v" id="print-ip">—</span></div>
+          <div class="row"><span class="k">协议 / 端口</span><span class="v">RAW / 9100</span></div>
+          <div class="btns"><button class="btn btn-sm" id="copy-ip" disabled onclick="copyIP()">复制 IP</button><button class="btn btn-primary btn-sm" onclick="tab('gd')">连接教程</button></div>
+          <p class="hint">电脑需要安装对应打印机驱动。</p>
         </div>
-        <div class="hint" id="op-msg"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========== 网络 ========== -->
-  <div class="panel" id="pnl-net">
-    <div class="grid">
-      <div class="card">
-        <h2>WiFi 状态</h2>
-        <div class="row"><span class="k">状态</span><span id="w-state" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">网络</span><span class="v" id="w-ssid">—</span></div>
-        <div class="row"><span class="k">IP 地址</span><span class="v" id="w-ip">—</span></div>
-        <div class="row"><span class="k">信号（当前）</span><span class="v" id="w-rssi">—</span></div>
-        <div class="row"><span class="k">近 1 分钟最差</span><span class="v" id="w-rssimin">—</span></div>
-        <div class="row"><span class="k">近 1 分钟均值</span><span class="v" id="w-rssiavg">—</span></div>
-        <div class="row"><span class="k">离线时长</span><span class="v" id="w-offline">—</span></div>
-        <div class="row"><span class="k">断线 / 重连次数</span><span class="v" id="w-cnt">—</span></div>
-        <div class="row"><span class="k">当前重试间隔</span><span class="v" id="w-retry">—</span></div>
-        <div class="row"><span class="k">后备配网 AP</span><span id="w-fb" class="badge b-gray">未开启</span></div>
-        <div class="hint">信号长期低于 <b>-75 dBm</b> 建议挪近路由器或加中继；低于 <b>-60 dBm</b> 才算健康。</div>
-      </div>
-
-      <div class="card">
-        <h2>连接到别的 WiFi</h2>
-        <select id="w-sel"><option value="">-- 先点扫描 --</option></select>
-        <input type="password" id="w-pass" placeholder="WiFi 密码" autocomplete="off">
-        <div class="btns">
-          <button class="btn btn-sm" onclick="scanWifi()">扫描网络</button>
-          <button class="btn btn-primary btn-sm" onclick="connectWifi()">连接</button>
+        <div class="card">
+          <div class="card-title"><h2>当前打印作业</h2><span id="j-active" class="badge b-gray">空闲</span></div>
+          <div class="row"><span class="k">客户端</span><span class="v" id="j-client">—</span></div>
+          <div class="row"><span class="k">已接收数据</span><span class="v" id="j-recv">—</span></div>
+          <div class="row"><span class="k">已发送至 USB</span><span class="v" id="j-sent">—</span></div>
+          <div class="row"><span class="k">速率 / 用时</span><span class="v" id="j-rate">—</span></div>
+          <details class="details"><summary>通信诊断</summary><div class="row"><span class="k">返回客户端</span><span class="v" id="j-ret">—</span></div><div class="row"><span class="k">占用通道</span><span class="v" id="q-owner">—</span></div><div class="row"><span class="k">收尾阶段</span><span class="v" id="q-finish">—</span></div></details>
+          <div class="hint">已发送的数据不等于打印机已完成出纸。</div>
         </div>
-        <div class="hint">仅支持 2.4GHz。连上后设备会换 IP，页面会自动跳转到新地址。
-          如果以后忘了 WiFi 密码或路由器换了 SSID，设备离线 3 分钟后会自动开一个
-          <b>PrintServer-Setup</b> 热点，连上去就能重新配置。</div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========== 系统 ========== -->
-  <div class="panel" id="pnl-sys">
-    <div class="grid">
-      <div class="card">
-        <h2>修改管理员密码</h2>
-        <input type="password" id="pw-old" placeholder="当前密码" autocomplete="current-password">
-        <input type="password" id="pw-new" placeholder="新密码（至少 4 位）" autocomplete="new-password">
-        <input type="password" id="pw-new2" placeholder="再输一次新密码" autocomplete="new-password">
-        <div class="btns"><button class="btn btn-primary btn-sm" onclick="changePwd()">保存新密码</button></div>
-        <div class="hint">改完密码所有登录会话会被踢下线（当前浏览器会自动重新登录）。
-          <b>忘记密码的救场办法</b>：按住设备上的 BOOT 键 10 秒不放，即可清空密码回到出厂状态。</div>
-      </div>
-
-      <div class="card">
-        <h2>固件升级（OTA）</h2>
-        <input type="file" id="fw-file" accept=".bin">
-        <input type="password" id="fw-pw" placeholder="OTA 密码（config.h 未设就留空）">
-        <div class="btns"><button class="btn btn-primary btn-sm" onclick="doOta()">上传并升级</button></div>
-        <div class="bar"><div class="fill" id="fw-bar"></div></div>
-        <div class="hint" id="fw-msg">选择 Arduino IDE 导出的 .bin 文件，上传后设备自动重启。</div>
-      </div>
-
-      <div class="card">
-        <h2>运维操作</h2>
-        <div class="hint" style="margin-top:0">长时间运行后如果出现打印异常，先试重启；
-          仍不行再恢复出厂（会清掉 WiFi 配置和管理员密码，需要重新配网）。</div>
-        <div class="btns">
-          <button class="btn btn-sm" onclick="restart()">重启设备</button>
-          <button class="btn btn-danger btn-sm" onclick="factoryReset()">恢复出厂设置</button>
+        <div class="card">
+          <div class="card-title"><h2>等待队列</h2><span class="chip" id="q-count">—</span></div>
+          <p class="subhead" style="margin-top:0">按接收顺序处理；仅可取消尚未开始的作业。</p>
+          <div id="q-items" class="queue-list"><div class="empty">正在读取队列…</div></div>
+          <p class="hint">等待的客户端须保持在线。USB 一次只占用一个通道。</p>
         </div>
       </div>
-    </div>
-  </div>
+      <div class="grid">
+        <div class="card">
+          <h2>运行统计</h2>
+          <div class="row"><span class="k">累计作业</span><span class="v" id="s-jobs">0</span></div>
+          <div class="row"><span class="k">累计数据量</span><span class="v" id="s-bytes">0 B</span></div>
+          <div class="row"><span class="k">失败作业</span><span class="v" id="s-fail">0</span></div>
+          <div class="row"><span class="k">最近一次</span><span class="v" id="s-last">—</span></div>
+          <details class="details"><summary>异常计数</summary><div class="row"><span class="k">USB 传输错误</span><span class="v" id="s-txerr">0</span></div><div class="row"><span class="k">队列满 / 拒绝</span><span class="v" id="s-rej">0</span></div></details>
+        </div>
+        <div class="card">
+          <h2>设备信息</h2>
+          <div class="row"><span class="k">运行时长</span><span class="v" id="y-up">—</span></div>
+          <div class="row"><span class="k">固件版本</span><span class="v" id="y-fw">—</span></div>
+          <details class="details"><summary>资源使用</summary><div class="row"><span class="k">可用内存</span><span class="v" id="y-heap">—</span></div><div class="row"><span class="k">可用 PSRAM</span><span class="v" id="y-psram">—</span></div></details>
+        </div>
+      </div>
+    </section>
 
-  <!-- ========== 添加打印机 ========== -->
-  <div class="panel" id="pnl-gd">
-    <div class="card">
-      <h2>在电脑上添加这台打印机</h2>
-      <div class="two">
-        <div>
-          <p class="k" style="margin-bottom:8px">Windows 10 / 11</p>
+    <section class="panel" id="pnl-pr" aria-labelledby="tab-pr">
+      <div class="grid">
+        <div class="card">
+          <div class="card-title"><h2>打印机连接</h2><span id="u-conn" class="badge b-gray">—</span></div>
+          <div class="row"><span class="k">序列号</span><span class="v" id="p-sn">—</span></div>
+          <div class="row"><span class="k">设备类别</span><span class="v" id="p-cls">—</span></div>
+          <div class="row"><span class="k">端口状态</span><span class="v" id="p-status">—</span></div>
+          <div class="row"><span class="k">状态更新</span><span class="v" id="p-age">—</span></div>
+          <p class="hint">如无法打印，检查电源、纸张、USB 线和打印机面板错误提示。</p>
+        </div>
+        <div class="card">
+          <h2>打印测试与恢复</h2>
+          <p class="subhead">测试设备与打印机之间的连接。</p>
+          <div class="btns"><button class="btn btn-primary managed idle" id="btn-testpage" onclick="testPage()">打印测试页</button><button class="btn managed idle" id="btn-resetprinter" onclick="prnReset()">软复位打印机</button></div>
+          <p class="hint" id="tp-note" hidden>此打印机需要电脑驱动产生打印数据，不支持固件自带测试页。请从电脑打印一页验证连接。</p>
+          <p class="hint" id="op-msg" role="status">恢复操作会在打印通道空闲时执行。如软复位无法恢复，请重新连接 USB 线或重启打印机。</p>
+        </div>
+        <div class="card">
+          <h2>USB 链路详情</h2>
+          <div class="row"><span class="k">VID : PID</span><span class="v" id="u-vidpid">—</span></div>
+          <div class="row"><span class="k">USB 版本</span><span class="v" id="u-ver">—</span></div>
+          <div class="row"><span class="k">传输协议</span><span class="v" id="u-proto">—</span></div>
+          <div class="row"><span class="k">IPP-over-USB</span><span id="u-ipp" class="badge b-gray">—</span></div>
+          <details class="details"><summary>高级 USB 诊断</summary>
+            <div class="row"><span class="k">设备地址</span><span class="v" id="u-addr">—</span></div>
+            <div class="row"><span class="k">打印机接口</span><span class="v" id="u-iface">—</span></div>
+            <div class="row"><span class="k">Bulk OUT</span><span class="v" id="u-epout">—</span></div>
+            <div class="row"><span class="k">Bulk IN</span><span class="v" id="u-epin">—</span></div>
+            <div class="row"><span class="k">重枚举次数</span><span class="v" id="u-enum">—</span></div>
+            <p class="hint" id="p-raw">—</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="pnl-net" aria-labelledby="tab-net">
+      <div class="grid">
+        <div class="card">
+          <div class="card-title"><h2>无线网络</h2><span id="w-state" class="badge b-gray">—</span></div>
+          <div class="row"><span class="k">当前网络</span><span class="v" id="w-ssid">—</span></div>
+          <div class="row"><span class="k">IP 地址</span><span class="v" id="w-ip">—</span></div>
+          <div class="row"><span class="k">信号强度</span><span class="v" id="w-rssi">—</span></div>
+          <div class="bar" aria-hidden="true"><div id="wifi-bar" class="fill"></div></div>
+          <p class="hint" id="wifi-advice">等待状态更新。</p>
+          <details class="details"><summary>网络诊断</summary>
+            <div class="row"><span class="k">近 1 分钟最差</span><span class="v" id="w-rssimin">—</span></div>
+            <div class="row"><span class="k">近 1 分钟均值</span><span class="v" id="w-rssiavg">—</span></div>
+            <div class="row"><span class="k">离线时长</span><span class="v" id="w-offline">—</span></div>
+            <div class="row"><span class="k">断线 / 重连次数</span><span class="v" id="w-cnt">—</span></div>
+            <div class="row"><span class="k">当前重试间隔</span><span class="v" id="w-retry">—</span></div>
+            <div class="row"><span class="k">备用配网热点</span><span id="w-fb" class="badge b-gray">—</span></div>
+          </details>
+        </div>
+        <div class="card">
+          <h2>连接 Wi-Fi</h2>
+          <p class="subhead">选择与电脑相同的 2.4GHz 网络。</p>
+          <label for="w-sel" class="field">无线网络</label><select id="w-sel"><option value="">请先扫描网络</option></select>
+          <label for="w-pass" class="field">Wi-Fi 密码</label><input type="password" id="w-pass" placeholder="开放网络可留空" autocomplete="off">
+          <div class="btns"><button class="btn connected idle" id="scan-btn" onclick="scanWifi()">扫描网络</button><button class="btn btn-primary connected idle" id="connect-btn" onclick="connectWifi()">连接网络</button></div>
+          <p class="hint" id="wifi-msg" role="status">连接成功后，请将手机或电脑接入相同网络，再使用新的 IP 地址打开管理页面。</p>
+        </div>
+      </div>
+      <div class="card section-gap">
+        <h2>找不到设备？</h2>
+        <p class="hint" style="margin-top:0">设备断网一段时间后将自动启用备用配网热点 <b>PrintServer-Setup</b>。连接该热点后，访问 <code>http://192.168.4.1</code> 并重新配置网络。已入网设备也可尝试 <code>http://printserver.local</code>（需客户端支持 mDNS）。</p>
+      </div>
+    </section>
+
+    <section class="panel" id="pnl-gd" aria-labelledby="tab-gd">
+      <div class="card">
+        <h2>快速连接</h2>
+        <p class="subhead">先完成设备连接，再在电脑上安装驱动。打印服务器只负责传输打印数据，不提供万能驱动。</p>
+        <div class="setup-steps">
+          <div class="step"><b>1</b><div class="steptext"><strong>连接打印机</strong><small>使用 USB 数据线连接打印机并开启电源。</small></div><button class="btn btn-sm" onclick="tab('pr')">查看状态</button></div>
+          <div class="step"><b>2</b><div class="steptext"><strong>连接同一局域网</strong><small>打印服务器与电脑连接同一路由器。</small></div><button class="btn btn-sm" onclick="tab('net')">网络设置</button></div>
+          <div class="step"><b>3</b><div class="steptext"><strong>安装驱动、添加打印机</strong><small>IP 地址 <code class="ipv">—</code>，RAW 端口 9100</small></div><button class="btn btn-sm" id="guide-copy" disabled onclick="copyIP()">复制 IP</button></div>
+        </div>
+      </div>
+      <div class="grid section-gap">
+        <div class="card">
+          <h2>Windows 10 / 11</h2>
           <ol>
-            <li>先装好 <b><span class="pmdl">该打印机</span></b> 的官方驱动</li>
-            <li>设置 → 蓝牙和其他设备 → 打印机和扫描仪 → <b>添加设备</b></li>
-            <li>点「<b>手动添加</b>」→「<b>使用 TCP/IP 地址或主机名添加打印机</b>」</li>
-            <li>设备类型选 <b>TCP/IP 设备</b>，主机名填 <b><span class="ipv">—</span></b></li>
-            <li>查询失败时点「<b>自定义</b>」→ 协议选 <b>Raw</b>，端口 <b>9100</b></li>
-            <li><b>务必取消勾选「SNMP 状态已启用」</b></li>
-            <li>驱动选已安装的 <b><span class="pmdl">该打印机</span></b></li>
+            <li>安装 <b class="pmdl">该打印机</b> 官方驱动。</li>
+            <li>设置 → 蓝牙和其他设备 → 打印机和扫描仪 → 添加设备。</li>
+            <li>选择「手动添加」→「使用 TCP/IP 地址或主机名添加打印机」。</li>
+            <li>设备类型选 TCP/IP 设备，主机名填 <b class="ipv">—</b>。</li>
+            <li>查询失败时点「自定义」，协议选 RAW，端口 <b>9100</b>。</li>
+            <li><b>取消勾选「SNMP 状态已启用」</b>，选择已安装驱动。</li>
           </ol>
         </div>
-        <div>
-          <p class="k" style="margin-bottom:8px">macOS</p>
+        <div class="card">
+          <h2>macOS</h2>
           <ol>
-            <li>先装 <span class="pmdl">该打印机</span> 的官方驱动（或用 Gutenprint）</li>
-            <li>系统设置 → 打印机与扫描器 → <b>添加打印机</b></li>
-            <li>切到 <b>IP</b> 标签页</li>
-            <li>协议选 <b>HP Jetdirect - Socket</b></li>
-            <li>地址填 <b><span class="ipv">—</span></b>，队列留空</li>
-            <li>「使用」选 <b>选择软件</b> → 搜 <span class="pmdl">该打印机</span> 的型号</li>
-            <li>添加后如果显示离线，手动点「<b>恢复</b>」</li>
+            <li>安装适用于 <b class="pmdl">该打印机</b> 的驱动。</li>
+            <li>系统设置 → 打印机与扫描器 → 添加打印机。</li>
+            <li>切到 IP 标签页，协议选「HP Jetdirect - Socket」。</li>
+            <li>地址填 <b class="ipv">—</b>，队列留空。</li>
+            <li>「使用」选对应驱动软件并添加；如显示暂停，检查连接后点恢复。</li>
           </ol>
         </div>
       </div>
-      <div class="hint">驱动装在各自电脑上，ESP32 只做 USB 数据透明转发 —— 这也是它对所有页面描述语言
-        （PCL / PostScript / ESC-POS / PJL / GDI 主机型）通用的原因。打印地址 <code>socket://<span class="ipv2">—</span>:9100</code></div>
-    </div>
-  </div>
+      <div class="card section-gap"><h2>兼容性说明</h2><p class="hint" style="margin-top:0">连接地址为 <code>socket://<span class="ipv2">—</span>:9100</code>。是否可从手机直接打印取决于打印机语言、客户端支持及协议兼容性，不保证所有 USB 打印机支持 AirPrint。</p></div>
+    </section>
 
-  <div class="foot">ESP32-S3 WiFi Print Server</div>
+    <section class="panel" id="pnl-sys" aria-labelledby="tab-sys">
+      <div class="grid">
+        <div class="card">
+          <div class="card-title"><h2>在线固件升级</h2><span id="ota-state" class="badge b-gray">—</span></div>
+          <p class="subhead" style="margin-top:0">通过设备的安全升级通道检查和安装固件。</p>
+          <div class="row"><span class="k">当前版本</span><span class="v" id="ota-current">—</span></div>
+          <div class="row"><span class="k">可用版本</span><span class="v" id="ota-latest">—</span></div>
+          <div class="bar" id="ota-progress" hidden><div class="fill" id="ota-fill"></div></div>
+          <p class="hint" id="ota-msg" role="status">正在读取升级通道状态…</p>
+          <div class="btns"><button class="btn btn-primary managed idle" id="ota-check" onclick="otaCommand('check')" disabled>检查更新</button><button class="btn managed idle" id="ota-install" onclick="otaCommand('install')" disabled>安装更新</button></div>
+          <p class="hint">升级前请确保网络与电源稳定、打印队列空闲。设备安装完成后会重启。</p>
+        </div>
+        <div class="card">
+          <h2>管理员密码</h2>
+          <p class="subhead">设置至少 8 位的独立密码，避免他人修改设备配置。</p>
+          <label for="pw-old" class="field">当前密码</label><input type="password" id="pw-old" autocomplete="current-password" placeholder="请输入当前密码">
+          <label for="pw-new" class="field">新密码</label><input type="password" id="pw-new" autocomplete="new-password" placeholder="至少 8 位" minlength="8" maxlength="32">
+          <label for="pw-new2" class="field">确认新密码</label><input type="password" id="pw-new2" autocomplete="new-password" placeholder="请再输入一次">
+          <div class="btns"><button class="btn btn-primary connected" onclick="changePwd()">保存新密码</button></div>
+          <p class="hint">更改密码会使其他已登录会话失效。忘记密码可按住设备 BOOT 键 10 秒恢复出厂状态。</p>
+        </div>
+        <div class="card">
+          <h2>手动固件升级</h2>
+          <p class="subhead">适用于维护人员；仅使用与此设备型号匹配的官方 .bin 固件，不要安装来源不明的文件。</p>
+          <label for="fw-file" class="field">固件文件</label><input type="file" id="fw-file" accept=".bin">
+          <label for="fw-pw" class="field">OTA 密码（若已设置）</label><input type="password" id="fw-pw" placeholder="未设置可留空" autocomplete="off">
+          <div class="btns"><button class="btn btn-primary managed idle" id="fw-btn" onclick="doOta()">上传并升级</button></div>
+          <div class="bar"><div class="fill" id="fw-bar"></div></div>
+          <p class="hint" id="fw-msg" role="status">安装时不要断开电源。完成后设备会自动重启。</p>
+        </div>
+        <div class="card">
+          <h2>设备维护</h2>
+          <p class="hint" style="margin-top:0">重启会中断当前连接，请在打印任务全部结束后操作。</p>
+          <div class="btns"><button class="btn managed idle" onclick="restart()">重启设备</button></div>
+          <details class="details"><summary>恢复出厂设置</summary><p class="hint" style="color:var(--err)">将清除 Wi-Fi 配置和管理员密码，需要重新配网。此操作不可撤销。</p><div class="btns"><button class="btn btn-danger connected idle" onclick="factoryReset()">恢复出厂设置</button></div></details>
+        </div>
+      </div>
+    </section>
+    <div class="foot">PrintServer · 本地设备控制台</div>
+  </main>
 </div>
-
-<!-- ========== 登录遮罩 ========== -->
-<div class="mask" id="loginMask">
+<div class="mask" id="loginMask" role="dialog" aria-modal="true" aria-labelledby="login-title">
   <div class="login">
-    <h2>管理员登录</h2>
-    <p class="hint" id="lgHint" style="margin-bottom:14px">查看和修改设置需要管理员身份。</p>
-    <input id="lgUser" type="text" autocomplete="username" placeholder="账号">
-    <input id="lgPass" type="password" autocomplete="current-password" placeholder="密码">
-    <div class="btns"><button class="btn btn-primary" style="flex:1" onclick="doLogin()">登录</button></div>
-    <div class="hint" id="lgMsg"></div>
-    <div class="hint" style="border-top:1px solid var(--line);padding-top:10px;margin-top:12px">
-      新设备默认账号 <b>admin</b> / 密码 <b>admin</b>。<br>
-      忘记密码：按住设备上的 BOOT 键 10 秒不放即可清空。
-    </div>
+    <div class="brandmark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M6 8V3h12v5M6 17H3V9h18v8h-3M6 14h12v7H6z"/></svg></div>
+    <h2 id="login-title">管理控制台</h2>
+    <p class="hint" id="lgHint">登录后连接网络及管理打印机。</p>
+    <form onsubmit="doLogin();return false" id="loginForm">
+      <label for="lgUser" class="field">账号</label><input id="lgUser" type="text" autocomplete="username" placeholder="管理员账号" value="admin">
+      <label for="lgPass" class="field">密码</label><input id="lgPass" type="password" autocomplete="current-password" placeholder="管理员密码">
+      <div class="btns"><button type="submit" class="btn btn-primary" id="login-btn">登录</button></div>
+      <p class="hint" id="lgMsg" role="status"></p>
+    </form>
+    <div class="login-foot hint">新设备默认账号及密码均为 <b>admin</b>。首次登录请立即更改密码。<br>忘记密码：长按设备 BOOT 键 10 秒恢复出厂状态。</div>
   </div>
 </div>
-
-<div id="toast"></div>
-
+<div id="toast" aria-live="polite" aria-atomic="false"></div>
 <script>
 function $(i){return document.getElementById(i)}
-function kb(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';return (b/1048576).toFixed(2)+' MB'}
-function ups(s){var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),x=s%60;
-  return (d?d+'天':'')+h+'时'+m+'分'+x+'秒'}
-function usbVer(h){while(h.length<4)h='0'+h;return parseInt(h.substr(0,2),16)+'.'+h.substr(2)}
-function setB(id,cls,txt){var e=$(id);if(!e)return;e.className='badge '+cls;e.textContent=txt}
-function show(id,on){var e=$(id);if(e)e.style.display=on?'':'none'}
-function toast(m,t){
-  var d=document.createElement('div');d.className='tst '+(t||'');d.textContent=m;
-  $('toast').appendChild(d);setTimeout(function(){if(d.parentNode)d.parentNode.removeChild(d)},2700);
-}
-function tab(t){
-  var ids=['ov','pr','net','sys','gd'];
-  for(var i=0;i<ids.length;i++){
-    $('pnl-'+ids[i]).className='panel'+(ids[i]===t?' on':'');
-    $('tab-'+ids[i]).className='tab'+(ids[i]===t?' active':'');
-  }
-}
+function val(i,v){$(i).textContent=(v===null||v===undefined||v==='')?'—':v}
+function show(i,on){$(i).hidden=!on}
+function kb(b){b=Number(b)||0;if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';return (b/1048576).toFixed(2)+' MB'}
+function ups(s){s=Math.max(0,Number(s)||0);var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),x=Math.floor(s%60);
+  return (d?d+'天 ':'')+h+'时 '+m+'分 '+x+'秒'}
+function usbVer(h){h=String(h||'0');while(h.length<4)h='0'+h;return parseInt(h.substr(0,2),16)+'.'+h.substr(2)}
+function setB(id,cls,txt){var e=$(id);e.className='badge '+cls;e.textContent=txt}
+function toast(m,t){var d=document.createElement('div');d.className='tst '+(t||'');d.textContent=m;$('toast').appendChild(d);
+  while($('toast').children.length>3)$('toast').removeChild($('toast').firstChild);
+  setTimeout(function(){if(d.parentNode)d.parentNode.removeChild(d)},t==='err'?6500:4000)}
+function hint(id,t,tone){var e=$(id);e.className='hint'+(tone?' '+tone:'');e.textContent=t}
 var AUTH={authRequired:true,authenticated:false,needChange:false};
-
-function post(url,body){
-  return fetch(url,{method:'POST',credentials:'same-origin',
-    headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
-    .then(function(r){return r.json().catch(function(){return {success:r.ok}}) })
-    .then(function(d){
-      if(d&&d.error==='unauthorized'){needLogin();return {fail:true}}
-      if(d&&d.error==='default-password'){toast('请先把出厂默认密码改掉','err');return {fail:true}}
-      return d||{};
-    });
+var activeTab='ov',fresh=false,channelBusy=true,recovery=false,attached=false,testPending=false,resetPending=false,ipAddress='',pollRunning=false,lastAuth=0,actionCount=0;
+var localUploading=false,wifiBusy=false,loginBusy=false,otaAction=false,otaKnown=false,otaStatus=null;
+var queueKey=null,lastOps={t:-1,r:-1};
+var titles={ov:'设备概览',pr:'打印管理',net:'网络设置',gd:'添加打印机',sys:'系统维护'};
+function tab(t){
+  if(!titles[t])return;activeTab=t;
+  Object.keys(titles).forEach(function(id){
+    $('pnl-'+id).className='panel'+(id===t?' on':'');
+    var b=$('tab-'+id);b.className='tab'+(id===t?' active':'');
+    if(id===t)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
+  });
+  val('page-title',titles[t]);document.title=titles[t]+' · PrintServer';window.scrollTo(0,0);
+  if(t==='sys')runPoll();
 }
-
+function authOk(){return !AUTH.authRequired||AUTH.authenticated}
+function remoteBusy(){return !!(otaStatus&&otaStatus.busy)}
+function updateControls(){
+  var locked=!fresh||!authOk()||localUploading||remoteBusy();
+  document.querySelectorAll('.connected,.managed').forEach(function(e){
+    e.disabled=locked||(e.classList.contains('managed')&&AUTH.authRequired&&AUTH.needChange)||
+      (e.classList.contains('idle')&&(channelBusy||wifiBusy));
+  });
+  $('fw-btn').disabled=$('fw-btn').disabled||recovery;
+  $('btn-testpage').disabled=$('btn-testpage').disabled||!attached||recovery||testPending;
+  $('btn-resetprinter').disabled=$('btn-resetprinter').disabled||!attached||resetPending;
+  $('ota-check').disabled=locked||(AUTH.authRequired&&AUTH.needChange)||channelBusy||wifiBusy||otaAction||!otaKnown||!otaStatus||!otaStatus.configured;
+  $('ota-install').disabled=$('ota-check').disabled||recovery||!otaStatus||!otaStatus.available;
+  $('copy-ip').disabled=$('guide-copy').disabled=!fresh||!ipAddress;
+}
 function needLogin(){
-  AUTH.authenticated=false;
-  $('loginMask').style.display='flex';
-  $('lgMsg').textContent='';
-  $('btnLogout').style.display='none';
+  AUTH.authenticated=false;fresh=false;show('loginMask',true);show('btnLogout',false);$('app').setAttribute('inert','');$('app').setAttribute('aria-hidden','true');
+  updateControls();
 }
-function hideLogin(){ $('loginMask').style.display='none'; $('btnLogout').style.display=''; }
-
+function hideLogin(){
+  show('loginMask',false);show('btnLogout',AUTH.authRequired);$('app').removeAttribute('inert');$('app').removeAttribute('aria-hidden');
+}
+function api(url,options){
+  options=options||{};options.credentials='same-origin';options.cache='no-store';
+  var abort=typeof AbortController!=='undefined'?new AbortController():null;
+  var timer=abort?setTimeout(function(){abort.abort()},6500):0;
+  if(abort)options.signal=abort.signal;
+  function clear(){if(timer)clearTimeout(timer)}
+  return fetch(url,options).then(function(r){
+    return r.json().catch(function(){return {error:'设备返回无效响应'}}).then(function(d){
+      clear();return {status:r.status,ok:r.ok,data:d||{}};
+    });
+  }).catch(function(e){clear();throw e});
+}
+function apiError(d){
+  if(d.error==='default-password')return '请先修改出厂管理员密码';
+  if(d.error==='cross-origin')return '请求被拒绝，请从设备地址直接访问';
+  if(d.error==='unauthorized')return '会话已过期，请重新登录';
+  return d.error||'操作失败，请稍后重试';
+}
+function post(url,body,login){
+  actionCount++;
+  return api(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body||''})
+    .then(function(r){
+      if(r.status===401&&!login)needLogin();
+      var d=r.data;
+      return r.ok&&d.success===true?d:{success:false,error:apiError(d)};
+    }).catch(function(){return {success:false,error:'连接中断，未能确认操作结果'};})
+    .then(function(d){actionCount--;return d});
+}
 function doLogin(){
+  if(loginBusy)return;
   var u=$('lgUser').value,p=$('lgPass').value;
-  $('lgMsg').textContent='登录中…';
-  post('/api/auth/login','user='+encodeURIComponent(u)+'&pass='+encodeURIComponent(p))
-  .then(function(d){
-    if(d.success){
-      $('lgPass').value='';$('lgMsg').textContent='';
-      hideLogin();AUTH.authenticated=true;AUTH.needChange=d.needChange;
-      toast('登录成功','ok');refresh();
-    } else {
-      $('lgMsg').textContent=d.error||'登录失败';
-      if(d.fail===false){}
-    }
+  if(!u||!p){hint('lgMsg','请输入账号及密码','err');return}
+  loginBusy=true;$('login-btn').disabled=true;hint('lgMsg','正在登录…');
+  post('/api/auth/login','user='+encodeURIComponent(u)+'&pass='+encodeURIComponent(p),true).then(function(d){
+    loginBusy=false;$('login-btn').disabled=false;
+    if(d.success){$('lgPass').value='';hint('lgMsg','');AUTH.authenticated=true;AUTH.needChange=!!d.needChange;hideLogin();show('needChange',AUTH.needChange);
+      lastAuth=0;toast('登录成功','ok');runPoll();}
+    else{hint('lgMsg',d.error,'err');$('lgPass').focus();}
   });
 }
 function doLogout(){
-  post('/api/auth/logout','').then(function(){
-    needLogin();AUTH.authenticated=false;toast('已退出登录','ok');
-  });
+  post('/api/auth/logout','').then(function(d){if(d.success){needLogin();toast('已退出登录','ok')}else toast(d.error,'err')});
 }
 function changePwd(){
   var o=$('pw-old').value,n=$('pw-new').value,n2=$('pw-new2').value;
-  if(!o||!n){ toast('请填写完整','err'); return; }
+  if(!o||!n||n!==n2){toast('请完整填写并确认两次新密码一致','err');return}
+  if(n.length<8||n.length>32){toast('密码长度应为 8–32 位','err');return}
   post('/api/auth/passwd','oldpass='+encodeURIComponent(o)+'&newpass='+encodeURIComponent(n)+'&newpass2='+encodeURIComponent(n2))
-  .then(function(d){
-    if(d.success){ toast('密码已更新','ok'); $('pw-old').value='';$('pw-new').value='';$('pw-new2').value='';
-      AUTH.needChange=false;refresh(); }
-    else toast(d.error||'修改失败','err');
+  .then(function(d){if(d.success){toast('密码已更新','ok');['pw-old','pw-new','pw-new2'].forEach(function(id){$(id).value='' });AUTH.needChange=false;show('needChange',false);updateControls();lastAuth=0;runPoll()}else toast(d.error,'err')});
+}
+function pollAuth(){
+  return api('/api/auth/state').then(function(r){
+    if(!r.ok)throw new Error('auth');AUTH=r.data;lastAuth=Date.now();
+    if(authOk())hideLogin();else needLogin();
+    show('needChange',AUTH.authRequired&&AUTH.authenticated&&AUTH.needChange);
+    if(!authOk()&&AUTH.locked)hint('lgMsg','登录暂时锁定，请约 '+Math.ceil((Number(AUTH.lockMs)||0)/1000)+' 秒后重试。','err');
   });
 }
-
-function pollAuth(){
-  return fetch('/api/auth/state',{credentials:'same-origin'})
-    .then(function(r){return r.json()})
-    .then(function(a){
-      AUTH=a;
-      if(!a.authRequired||a.authenticated){hideLogin();}else{needLogin();}
-      show('needChange', a.authenticated && a.needChange);
-    }).catch(function(){});
+function stale(){
+  fresh=false;otaKnown=false;$('live-indicator').className='live-indicator bad';val('live-indicator','连接中断');show('linkStale',authOk());
+  if(authOk()){val('hero-title','设备状态暂不可用');val('hero-desc','下方为上一次读取的数据。请检查网络，系统正在自动重试。')}
+  else if(!loginBusy)hint('lgMsg','暂时无法连接设备，请检查网络。','err');
+  updateControls();
 }
-
-var lastOps={t:-1,r:-1};
-function refresh(){
-  if(document.hidden) return Promise.resolve();
-  return fetch('/api/status',{credentials:'same-origin'})
-   .then(function(r){
-     if(r.status===401){needLogin();throw new Error('401')}
-     return r.json();
-   })
-   .then(function(d){
-     var ip = d.wifi.connected ? d.wifi.ip : '192.168.4.1';
-     $('topSub').textContent = (d.printer.mdl||'打印机') + '  ·  ' + ip;
-     $('topFw').textContent = 'v' + d.stats.fw;
-     $('y-up').textContent = ups(d.stats.uptime);
-     $('y-heap').textContent = (d.stats.freeHeap/1024).toFixed(0)+' KB';
-     $('y-psram').textContent = (d.stats.freePsram/1024).toFixed(0)+' KB';
-     $('y-fw').textContent = d.stats.fw;
-
-     // 打印机
-     var ps=d.printer.state;
-     if(d.printer.recoveryRequired) setB('p-state','b-red','待恢复');
-     else if(ps===3) setB('p-state','b-green pulse','打印中');
-     else if(ps===2) setB('p-state','b-green','就绪');
-     else if(ps===1) setB('p-state','b-yellow','初始化中');
-     else setB('p-state','b-red','未连接');
-
-     if(!d.printer.portStatusValid){ setB('p-port','b-gray','状态不可读'); }
-     else if(d.printer.paperOut){ setB('p-port','b-red','缺纸'); }
-     else if(d.printer.error){ setB('p-port','b-red','打印机报错'); }
-     else if(d.printer.offline){ setB('p-port','b-yellow','离线'); }
-     else { setB('p-port','b-green','正常'); }
-
-     var mdlName = d.printer.mdl || '该打印机';
-     var pm=document.querySelectorAll('.pmdl');
-     for(var i=0;i<pm.length;i++) pm[i].textContent=mdlName;
-     $('p-mdl').textContent=d.printer.mdl||'—';
-     $('p-mfg').textContent=d.printer.mfg||'—';
-     $('p-cmd').textContent=d.printer.cmd||'—';
-     $('p-sn').textContent=d.printer.sern||'—';
-     $('p-cls').textContent=d.printer.cls||'—';
-     $('p-status').textContent=d.printer.statusText||'—';
-     var tpOk=(d.printer.testPageOk!==false);
-     $('btn-testpage').style.display=tpOk?'':'none';
-     $('tp-note').style.display=tpOk?'none':'';
-     $('p-age').textContent=d.printer.portStatusValid?(d.printer.statusAge/1000).toFixed(1)+' 秒前':'—';
-     $('p-raw').textContent=d.printer.deviceId?('Device ID: '+d.printer.deviceId):'（该机型未提供 Device ID）';
-
-     var st=d.printer.stalled;
-     show('prStall',st);
-     if(d.printer.recoveryRequired) $('prStallTxt').textContent=d.printer.stallReason||'上次作业中断：待 USB 恢复，必要时人工复位或重插。';
-     else if(st)$('prStallTxt').innerHTML='<b>打印机连续无响应，已进入保护期。</b>此期间新作业会立刻失败返回，'+
-       '但网页保持可用。原因：'+esc(d.printer.stallReason)+'。请先检查打印机是否缺纸、卡纸或处于错误状态。';
-
-     // USB
-     setB('u-conn', d.usb.attached?'b-green':'b-red', d.usb.attached?'已连接':'未连接');
-     $('u-vidpid').textContent=d.usb.attached?(d.usb.vid+':'+d.usb.pid):'—';
-     $('u-ver').textContent=d.usb.attached?usbVer(d.usb.bcdUsb):'—';
-     $('u-addr').textContent=d.usb.attached?d.usb.devAddr:'—';
-     $('u-iface').textContent=d.usb.attached?('#'+d.usb.iface+'  ('+d.usb.ifaceClass+'/'+d.usb.subClass+')'):'—';
-     $('u-proto').textContent=d.usb.attached
-       ?(d.usb.protocol===2?'双向 (1284)':d.usb.protocol===1?'单向':d.usb.protocol===3?'IEEE 1284.4':'其他 '+d.usb.protocol):'—';
-     $('u-epout').textContent=d.usb.attached?('0x'+d.usb.epOut+'  '+d.usb.epOutMps+' 字节/包'):'—';
-     $('u-epin').textContent=d.usb.attached?('0x'+d.usb.epIn+'  '+d.usb.epInMps+' 字节/包'):'—';
-     if(d.usb.attached){ if(d.usb.ipp) setB('u-ipp','b-blue','是（'+d.usb.ippIfaces+' 个接口）');
-       else setB('u-ipp','b-gray','否'); } else setB('u-ipp','b-gray','—');
-     $('u-enum').textContent=d.usb.enumCount;
-
-     // 作业
-     if(d.job.active){
-       setB('j-active','b-green pulse','进行中');
-       var rate=d.job.elapsed>500?(d.job.bytesReceived/1024/(d.job.elapsed/1000)).toFixed(1)+' KB/s':'—';
-       $('j-rate').textContent=rate+' / '+(d.job.elapsed/1000).toFixed(1)+' 秒';
-     }else{
-       setB('j-active','b-gray','空闲');
-       $('j-rate').textContent='—';
-     }
-     $('j-client').textContent=d.job.client||'—';
-     $('j-recv').textContent=kb(d.job.bytesReceived);
-     $('j-sent').textContent=kb(d.job.bytesSent);
-     $('j-ret').textContent=kb(d.job.bytesReturned);
-
-     var q=d.queue||{owner:0,items:[],capacity:4};
-     $('q-owner').textContent=['空闲','RAW','IPP','USB/IP独占','维护'][q.owner]||'未知';
-     $('q-finish').textContent=(d.diagnostics&&d.diagnostics.finish)||'—';
-     $('q-count').textContent=q.items.length+' / '+q.capacity;
-     var list=$('q-items'); list.textContent='';
-     q.items.forEach(function(e,i){
-       var row=document.createElement('div');row.className='row';
-       var lbl=document.createElement('span');lbl.className='k';
-       lbl.textContent=(i+1)+'. #'+e.id+' '+(e.kind===1?'RAW':'IPP')+' '+e.peer;
-       var button=document.createElement('button');button.className='btn btn-sm btn-ghost';
-       button.textContent='取消';button.onclick=function(){
-         if(confirm('取消等待作业 #'+e.id+'？')) post('/api/queue/cancel','id='+encodeURIComponent(e.id))
-           .then(function(r){toast(r.success?'已取消':(r.error||'无法取消'),r.success?'ok':'err')});
-       };
-       row.appendChild(lbl);row.appendChild(button);list.appendChild(row);
-     });
-     // 统计
-     $('s-jobs').textContent=d.stats.totalJobs;
-     $('s-bytes').textContent=kb(d.stats.totalBytes);
-     $('s-fail').textContent=d.stats.failedJobs;
-     $('s-txerr').textContent=d.stats.txErrors;
-     $('s-rej').textContent=d.stats.rejected;
-     $('s-last').textContent=d.stats.lastJob||'—';
-
-     // WiFi
-     if(d.wifi.connected) setB('w-state','b-green','已连接');
-     else setB('w-state', d.wifi.mode==='ap'?'b-yellow':'b-red', d.wifi.mode==='ap'?'配网模式':'已断线');
-     $('w-ssid').textContent=d.wifi.ssid||'—';
-     $('w-ip').textContent=d.wifi.ip;
-     $('w-rssi').textContent=d.wifi.connected?(d.wifi.rssi+' dBm'):'—';
-     $('w-rssimin').textContent=d.wifi.rssiMin?(d.wifi.rssiMin+' dBm'):'—';
-     $('w-rssiavg').textContent=d.wifi.rssiAvg?(d.wifi.rssiAvg+' dBm'):'—';
-     $('w-offline').textContent=d.wifi.offlineMs>0?ups(Math.floor(d.wifi.offlineMs/1000)):'在线';
-     $('w-cnt').textContent=d.wifi.disconnects+' 次 / '+d.wifi.reconnects+' 次';
-     $('w-retry').textContent=(d.wifi.retryMs/1000)+' 秒';
-     if(d.wifi.fallbackAp) setB('w-fb','b-yellow','已开启'); else setB('w-fb','b-gray','未开启');
-
-     var ips=document.getElementsByClassName('ipv');
-     for(var k=0;k<ips.length;k++) ips[k].textContent=ip;
-     var ips2=document.getElementsByClassName('ipv2');
-     for(var k2=0;k2<ips2.length;k2++) ips2[k2].textContent=ip;
-
-     // 异步操作结果
-     if(d.ops){
-       if(lastOps.t!==d.ops.testpage){
-         lastOps.t=d.ops.testpage;
-         if(d.ops.testpage===2) toast('测试页：'+d.ops.testpageMsg,'ok');
-         else if(d.ops.testpage===3) toast('测试页失败：'+d.ops.testpageMsg,'err');
-       }
-       if(lastOps.r!==d.ops.usbReset){
-         lastOps.r=d.ops.usbReset;
-         if(d.ops.usbReset===2) toast(d.ops.usbResetMsg,'ok');
-         else if(d.ops.usbReset===3) toast('复位失败：'+d.ops.usbResetMsg,'err');
-       }
-     }
-   }).catch(function(e){});
-}
-function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
-  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
-
-function scanWifi(){
-  var sel=$('w-sel');sel.innerHTML='<option value="">扫描中…</option>';
-  var t0=Date.now(),seq0=-1,first=true;
-  // 只有第一次请求带 start=1 触发扫描，之后只读结果（不会重启扫描）。
-  // seq 变了 = 新结果到了。扫描期间热点可能短暂中断，请求失败就继续等。
-  function done(d){
-    sel.innerHTML='<option value="">-- 选择网络 --</option>';
-    var n=(d&&d.list)||[];
-    n.sort(function(a,b){return b.rssi-a.rssi});
-    n.forEach(function(x){
-      var o=document.createElement('option');
-      o.value=x.ssid;o.textContent=x.ssid+'  ('+x.rssi+' dBm)'+(x.secure?'  需要密码':'');
-      sel.appendChild(o);
+function render(d){
+  var p=d.printer,w=d.wifi,s=d.stats,u=d.usb,j=d.job,q=d.queue||{owner:0,items:[],capacity:4};
+  if(!p||!w||!s||!u||!j||!Array.isArray(q.items))throw new Error('invalid status');
+  fresh=true;show('linkStale',false);$('live-indicator').className='live-indicator good';val('live-indicator','设备在线');
+  var ps=p.state,mdl=p.mdl||'USB 打印机',prText,prClass,detail;
+  recovery=!!p.recoveryRequired;attached=!!u.attached;testPending=!!(d.ops&&d.ops.testpage===1);resetPending=!!(d.ops&&d.ops.usbReset===1);
+  if(recovery||p.stalled){prText='待恢复';prClass='b-red';detail='请检查打印机状态'}
+  else if(p.portStatusValid&&p.paperOut){prText='缺纸';prClass='b-red';detail='请添加纸张'}
+  else if(p.portStatusValid&&p.error){prText='打印机报错';prClass='b-red';detail='请检查打印机面板'}
+  else if(p.portStatusValid&&p.offline){prText='离线';prClass='b-yellow';detail='请确认打印机已就绪'}
+  else if(ps===3){prText='通信中';prClass='b-blue';detail='正在传输打印数据'}
+  else if(ps===2){prText='已就绪';prClass='b-green';detail=p.portStatusValid?'打印机反馈正常':'打印机反馈状态不可读'}
+  else if(ps===1){prText='初始化中';prClass='b-yellow';detail='正在识别设备'}
+  else{prText='未连接';prClass='b-red';detail='请检查打印机和 USB 线'}
+  setB('p-state',prClass,prText);
+  if(!p.portStatusValid)setB('p-port','b-gray','状态不可读');
+  else if(p.paperOut)setB('p-port','b-red','缺纸');
+  else if(p.error)setB('p-port','b-red','打印机报错');
+  else if(p.offline)setB('p-port','b-yellow','离线');
+  else setB('p-port','b-green','正常');
+  var ip=w.ip||'192.168.4.1';ipAddress=w.connected?ip:'';
+  val('topSub',mdl+' · '+ip);val('topFw','v'+s.fw);val('y-fw',s.fw);
+  val('metric-pr',prText);val('metric-pr-detail',p.mdl||detail);
+  val('metric-net',w.connected?'已连接':w.mode==='ap'?'待配网':'未连接');
+  val('metric-net-detail',w.connected?(w.ssid||ip)+(w.rssi?' · '+w.rssi+' dBm':''):'连接 2.4GHz Wi-Fi');
+  val('metric-queue',q.items.length+' 份');val('metric-queue-detail',j.active||q.owner===1||q.owner===2?'正在处理打印任务':q.owner!==0?'通道占用中':'当前通道空闲');
+  var heroTitle='打印连接已就绪',heroDesc='可在同一局域网内添加 '+mdl+'，使用匹配驱动发送打印任务。';
+  if(AUTH.needChange&&AUTH.authRequired){heroTitle='请修改管理员密码';heroDesc='设置新密码后即可使用设备全部管理功能。'}
+  else if(recovery||p.stalled){heroTitle='打印机需要恢复';heroDesc='检查打印机面板、USB 数据线和电源。打开打印管理查看状态及恢复操作。'}
+  else if(!w.connected){heroTitle='请连接无线网络';heroDesc='进入网络设置，将设备接入日常使用的 2.4GHz Wi-Fi。'}
+  else if(ps===0||ps===1||!p.connected){heroTitle=ps===1?'正在识别打印机':'等待连接打印机';heroDesc=detail+'。完成连接后再添加打印机。'}
+  else if(prClass==='b-red'||prClass==='b-yellow'){heroTitle=prText;heroDesc=detail+'，处理后再发送打印任务。'}
+  else if(q.owner!==0||j.active){heroTitle=q.owner===1||q.owner===2||j.active?'正在传输打印任务':'打印通道占用中';heroDesc=q.items.length?'还有 '+q.items.length+' 份任务等待处理。':'发送完成后请等待打印机实际出纸。'}
+  val('hero-title',heroTitle);val('hero-desc',heroDesc);
+  val('print-ip',ipAddress||'尚未入网');setB('address-mode',w.connected?'b-green':'b-yellow',w.connected?'已入网':'待配网');
+  document.querySelectorAll('.pmdl').forEach(function(e){e.textContent=p.mdl||'该打印机'});
+  document.querySelectorAll('.ipv,.ipv2').forEach(function(e){e.textContent=ipAddress||'待配网'});
+  val('p-mdl',p.mdl);val('p-mfg',p.mfg);val('p-cmd',p.cmd);val('p-sn',p.sern);val('p-cls',p.cls);val('p-status',p.statusText);
+  show('btn-testpage',p.testPageOk!==false);show('tp-note',p.testPageOk===false);
+  val('p-age',p.portStatusValid?(p.statusAge/1000).toFixed(1)+' 秒前':'—');
+  val('p-raw',p.deviceId?'Device ID: '+p.deviceId:'该机型未提供 Device ID');
+  show('prStall',!!p.stalled||recovery);
+  val('prStallTxt',(p.stallReason?p.stallReason+'。':'')+'请检查缺纸、卡纸或打印机错误；必要时重新连接 USB 线或重启打印机。');
+  setB('u-conn',u.attached?'b-green':'b-red',u.attached?'已连接':'未连接');
+  val('u-vidpid',u.attached?u.vid+':'+u.pid:'—');val('u-ver',u.attached?usbVer(u.bcdUsb):'—');
+  val('u-addr',u.attached?u.devAddr:'—');val('u-iface',u.attached?'#'+u.iface+' ('+u.ifaceClass+'/'+u.subClass+')':'—');
+  val('u-proto',u.attached?({1:'单向',2:'双向 (1284)',3:'IEEE 1284.4'}[u.protocol]||'其他 '+u.protocol):'—');
+  val('u-epout',u.attached?'0x'+u.epOut+' · '+u.epOutMps+' 字节/包':'—');val('u-epin',u.attached?'0x'+u.epIn+' · '+u.epInMps+' 字节/包':'—');
+  setB('u-ipp',u.attached&&u.ipp?'b-blue':'b-gray',u.attached?(u.ipp?'支持 · '+u.ippIfaces+' 接口':'未检测到'):'—');val('u-enum',u.enumCount);
+  setB('j-active',j.active?'b-blue':'b-gray',j.active?'传输中':'空闲');
+  val('j-client',j.active?(j.client||'未知'):'—');val('j-recv',j.active?kb(j.bytesReceived):'—');val('j-sent',j.active?kb(j.bytesSent):'—');val('j-ret',j.active?kb(j.bytesReturned):'—');
+  val('j-rate',j.active?((j.elapsed>500?(j.bytesReceived/1024/(j.elapsed/1000)).toFixed(1)+' KB/s':'—')+' / '+(j.elapsed/1000).toFixed(1)+' 秒'):'—');
+  val('q-owner',['空闲','RAW','IPP','USB/IP 独占','维护'][q.owner]||'未知');
+  val('q-finish',d.diagnostics&&d.diagnostics.finish);
+  val('q-count',q.items.length+' / '+q.capacity);channelBusy=q.owner!==0||j.active||q.items.length>0;
+  var key=JSON.stringify(q.items.map(function(e){return [e.id,e.kind,e.peer]}));
+  if(queueKey!==key){
+    queueKey=key;var list=$('q-items');list.textContent='';
+    if(!q.items.length){var empty=document.createElement('div');empty.className='empty';empty.textContent='没有等待中的打印任务';list.appendChild(empty)}
+    q.items.forEach(function(e,i){
+      var row=document.createElement('div');row.className='row';
+      var lbl=document.createElement('div');lbl.className='queue-label';
+      var title=document.createElement('strong');title.textContent=(i+1)+'. 作业 #'+e.id;
+      var sub=document.createElement('small');sub.textContent=(e.kind===1?'RAW':'IPP')+' · '+e.peer;lbl.appendChild(title);lbl.appendChild(sub);
+      var button=document.createElement('button');button.className='btn btn-sm btn-ghost managed';button.textContent='取消';button.setAttribute('aria-label','取消等待作业 #'+e.id);
+      button.onclick=function(){if(!confirm('取消等待作业 #'+e.id+'？'))return;button.disabled=true;
+        post('/api/queue/cancel','id='+encodeURIComponent(e.id)).then(function(r){toast(r.success?'等待作业已取消':r.error,r.success?'ok':'err');runPoll();updateControls()})};
+      row.appendChild(lbl);row.appendChild(button);list.appendChild(row);
     });
-    if(!n.length) toast(d&&d.err?'扫描失败，请再点一次':'没有扫描到网络','err');
   }
-  (function poll(){
-    fetch('/api/wifi/scan'+(first?'?start=1':''),{credentials:'same-origin'}).then(function(r){
-      if(r.status===401){needLogin();throw new Error('401')} return r.json()})
-    .then(function(d){
-      if(d.busy){sel.innerHTML='<option value="">-- 选择网络 --</option>';toast("打印进行中，暂不扫描网络","err");return}
-      if(first){first=false;seq0=d.seq;}
-      if(d.seq!==seq0 && !d.scanning){done(d);return}
-      if(Date.now()-t0<20000){setTimeout(poll,1000);return}
-      done(d);
-    }).catch(function(e){
-      if(e&&e.message==='401') return;
-      if(Date.now()-t0<20000){setTimeout(poll,1500)} else done(null);
+  val('s-jobs',s.totalJobs);val('s-bytes',kb(s.totalBytes));val('s-fail',s.failedJobs);val('s-txerr',s.txErrors);val('s-rej',s.rejected);val('s-last',s.lastJob);
+  val('y-up',ups(s.uptime));val('y-heap',kb(s.freeHeap));val('y-psram',kb(s.freePsram));
+  setB('w-state',w.connected?'b-green':w.mode==='ap'?'b-yellow':'b-red',w.connected?'已连接':w.mode==='ap'?'配网模式':'已断线');
+  var signal=w.rssi>=-60?'良好':w.rssi>=-75?'一般':'较弱';
+  val('w-ssid',w.ssid);val('w-ip',ip);val('w-rssi',w.connected?w.rssi+' dBm · '+signal:'—');
+  $('wifi-bar').style.width=w.connected?Math.max(0,Math.min(100,(w.rssi+100)*2))+'%':'0%';
+  val('wifi-advice',!w.connected?'请连接附近可用的 2.4GHz Wi-Fi。':w.rssi<-75?'信号较弱，建议靠近路由器，避免打印过程断线。':w.rssi<-60?'信号一般，若经常断线，建议减小距离。':'信号良好。');
+  val('w-rssimin',w.rssiMin?w.rssiMin+' dBm':'—');val('w-rssiavg',w.rssiAvg?w.rssiAvg+' dBm':'—');
+  val('w-offline',w.connected?'在线':w.offlineMs>0?ups(Math.floor(w.offlineMs/1000)):'离线');val('w-cnt',w.disconnects+' 次 / '+w.reconnects+' 次');val('w-retry',(w.retryMs/1000)+' 秒');
+  setB('w-fb',w.fallbackAp?'b-yellow':'b-gray',w.fallbackAp?'已开启':'未开启');
+  if(d.ops){
+    if(lastOps.t!==d.ops.testpage){
+      if(d.ops.testpage===1)hint('op-msg','测试页请求已排队，等待设备执行。');
+      if(d.ops.testpage===2||d.ops.testpage===3){hint('op-msg','测试页：'+d.ops.testpageMsg,d.ops.testpage===2?'ok':'err');if(lastOps.t>=0)toast('测试页：'+d.ops.testpageMsg,d.ops.testpage===2?'ok':'err')}
+      lastOps.t=d.ops.testpage;
+    }
+    if(lastOps.r!==d.ops.usbReset){
+      if(d.ops.usbReset===1)hint('op-msg','复位请求已排队，等待设备执行。');
+      if(d.ops.usbReset===2||d.ops.usbReset===3){hint('op-msg',d.ops.usbResetMsg,d.ops.usbReset===2?'ok':'err');if(lastOps.r>=0)toast(d.ops.usbResetMsg,d.ops.usbReset===2?'ok':'err')}
+      lastOps.r=d.ops.usbReset;
+    }
+  }
+  updateControls();
+}
+var otaLabels={unconfigured:['b-gray','未配置'],idle:['b-gray','待检查'],checking:['b-blue','检查中'],current:['b-green','已是最新'],available:['b-blue','有新版本'],installing:['b-blue','安装中'],rebooting:['b-green','正在重启'],error:['b-red','发生错误']};
+function pollOta(){
+  return api('/api/ota/status').then(function(r){
+    if(r.status===401){needLogin();return}
+    if(!r.ok)throw new Error('ota');
+    var d=r.data,label=otaLabels[d.state]||['b-gray','待检查'];otaStatus=d;otaKnown=true;
+    setB('ota-state',label[0],label[1]);val('ota-current',d.currentVersion);val('ota-latest',d.latestVersion);
+    show('ota-progress',d.state==='installing'||d.state==='rebooting');
+    var progress=Math.max(0,Math.min(100,Number(d.progress)||0));$('ota-fill').style.width=progress+'%';
+    var m=d.configured?(d.message||'点击检查更新。'):'升级通道尚未启用，请联系设备提供方。可以暂时使用手动升级功能。';
+    if(d.state==='installing')m+=' ('+progress+'%)';
+    hint('ota-msg',m,d.state==='error'?'err':d.state==='current'?'ok':'');updateControls();
+  }).catch(function(){
+    otaKnown=false;setB('ota-state','b-gray','暂不可用');hint('ota-msg','暂时无法读取在线升级状态，请检查连接后重试。','err');updateControls();
+  });
+}
+function otaCommand(kind){
+  if(otaAction||!otaKnown||!otaStatus||!otaStatus.configured)return;
+  if(kind==='install'&&!confirm('确认安装固件 '+otaStatus.latestVersion+'？设备将重启，请确保电源和网络稳定、打印任务已结束。'))return;
+  otaAction=true;updateControls();
+  post('/api/ota/'+kind,kind==='install'?'version='+encodeURIComponent(otaStatus.latestVersion):'').then(function(d){
+    otaAction=false;
+    if(d.success){otaStatus.busy=true;otaStatus.state=kind==='check'?'checking':'installing';setB('ota-state','b-blue',kind==='check'?'检查中':'安装中');hint('ota-msg','请求已接受，等待设备执行。')}
+    else hint('ota-msg',d.error,'err');
+    updateControls();runPoll();
+  });
+}
+function runPoll(){
+  if(document.hidden||pollRunning||localUploading||wifiBusy||actionCount||loginBusy)return Promise.resolve();
+  pollRunning=true;
+  var authNeeded=!lastAuth||Date.now()-lastAuth>20000;
+  return (authNeeded?pollAuth():Promise.resolve()).then(function(){
+    if(!authOk())return;
+    return api('/api/status').then(function(r){
+      if(r.status===401){needLogin();return}
+      if(!r.ok)throw new Error('status');
+      render(r.data);
+      if(activeTab==='sys'||remoteBusy()||!otaKnown)return pollOta();
     });
-  })();
+  }).catch(stale).then(function(){pollRunning=false});
+}
+function copyIP(){
+  if(!ipAddress||!fresh)return;
+  function fallback(){var a=document.createElement('textarea');a.value=ipAddress;a.style.cssText='position:fixed;top:0;left:-2000px';document.body.appendChild(a);a.select();
+    var ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();if(ok)toast('IP 地址已复制','ok');else window.prompt('请手动复制 IP 地址',ipAddress)}
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(ipAddress).then(function(){toast('IP 地址已复制','ok')}).catch(fallback)}else fallback();
+}
+function scanWifi(){
+  if(wifiBusy)return;wifiBusy=true;updateControls();var sel=$('w-sel');sel.textContent='';var start=document.createElement('option');start.value='';start.textContent='正在扫描…';sel.appendChild(start);
+  var t0=Date.now(),seq0=-1,first=true;
+  hint('wifi-msg','正在扫描周围的无线网络，可能需要十几秒。');
+  function done(d,error){
+    wifiBusy=false;sel.textContent='';var ph=document.createElement('option');ph.value='';ph.textContent='请选择网络';sel.appendChild(ph);
+    var list=(d&&Array.isArray(d.list))?d.list:[];list.sort(function(a,b){return b.rssi-a.rssi});
+    list.forEach(function(n){var o=document.createElement('option');o.value=n.ssid;o.textContent=n.ssid+' ('+n.rssi+' dBm)'+(n.secure?' · 加密':' · 开放');sel.appendChild(o)});
+    if(error||!list.length)hint('wifi-msg',error||(d&&d.err?'扫描失败，请重试。':'未扫描到网络。请确认路由器开启 2.4GHz。'),'err');
+    else hint('wifi-msg','已找到 '+list.length+' 个网络，请选择后输入密码。','ok');
+    updateControls();runPoll();
+  }
+  function poll(){
+    api('/api/wifi/scan'+(first?'?start=1':'')).then(function(r){
+      if(r.status===401){needLogin();done(null,'登录已过期');return}
+      var d=r.data;if(d.busy){done(null,'打印通道正忙，请稍后扫描');return}
+      if(!r.ok){done(null,apiError(d));return}
+      if(first){first=false;seq0=d.seq}
+      if(d.seq!==seq0&&!d.scanning){done(d);return}
+      if(Date.now()-t0<25000)setTimeout(poll,1000);else done(d);
+    }).catch(function(){if(Date.now()-t0<25000)setTimeout(poll,1500);else done(null,'扫描超时，请检查设备热点连接。')});
+  }
+  poll();
 }
 function connectWifi(){
-  var s=$('w-sel').value,p=$('w-pass').value;
-  if(!s){toast('请先扫描并选择网络','err');return}
-  if(p.length&&(p.length<8||p.length>63)){toast('WiFi 密码应为 8-63 位（开放网络留空）','err');return}
-  toast('正在连接 '+s+'，热点保持开启，请稍候…','ok');
-  post('/api/wifi/connect','ssid='+encodeURIComponent(s)+'&password='+encodeURIComponent(p))
-  .then(function(d){
-    if(!d.success){toast(d.error||'连接请求失败','err');return}
+  if(wifiBusy)return;var s=$('w-sel').value,p=$('w-pass').value;
+  if(!s){hint('wifi-msg','请先扫描并选择无线网络。','err');return}
+  if(p.length&&(p.length<8||p.length>63)){hint('wifi-msg','Wi-Fi 密码应为 8–63 位，开放网络留空。','err');return}
+  wifiBusy=true;updateControls();hint('wifi-msg','正在连接 '+s+'，请保持与设备的连接。');
+  function done(msg,tone){wifiBusy=false;hint('wifi-msg',msg,tone);updateControls();runPoll()}
+  post('/api/wifi/connect','ssid='+encodeURIComponent(s)+'&password='+encodeURIComponent(p)).then(function(d){
+    if(!d.success){done(d.error,'err');return}
     var t0=Date.now();
-    (function poll(){
-      fetch('/api/wifi/connect-state',{credentials:'same-origin'}).then(function(r){return r.json()})
-      .then(function(c){
-        if(c.state===2){
-          toast('连接成功，新 IP: '+c.ip+'。请把手机/电脑连回 '+c.ssid+'，再打开 http://'+c.ip,'ok');
-          var w=$('w-ip'); if(w) w.textContent=c.ip;
-          return;
-        }
-        if(c.state===3){toast('连接失败：密码错误或信号太弱，原配置未改动','err');return}
-        if(Date.now()-t0<40000) setTimeout(poll,1500); else toast('连接超时，请重试','err');
-      }).catch(function(){ if(Date.now()-t0<40000) setTimeout(poll,2000);
-        else toast('和设备的连接断了：如果它已换到新 WiFi，请连到该网络后访问 http://printserver.local','err'); });
-    })();
-  }).catch(function(){toast('请求失败，请检查是否仍连着设备热点','err')});
+    function poll(){
+      api('/api/wifi/connect-state').then(function(r){
+        if(r.status===401){needLogin();done('登录已过期，请重新登录。','err');return}
+        if(!r.ok)throw new Error('connect');var c=r.data;
+        if(c.state===2){$('w-pass').value='';done('连接成功。请将手机/电脑接入 '+c.ssid+' 后访问 http://'+c.ip,'ok');return}
+        if(c.state===3){done('连接失败：请确认密码与信号强度。原配置未改动。','err');return}
+        if(Date.now()-t0<40000)setTimeout(poll,1500);else done('连接超时，请检查网络。','err');
+      }).catch(function(){if(Date.now()-t0<40000)setTimeout(poll,2000);else done('与设备连接中断：若已切换网络，请尝试访问 http://printserver.local','err')});
+    }poll();
+  });
 }
-function restart(){ if(confirm('确定重启设备？')){post('/api/restart','').then(function(){
-  toast('重启中…','ok');setTimeout(function(){location.reload()},11000)});} }
-function factoryReset(){
-  if(!confirm('恢复出厂会清除 WiFi 配置和管理员密码，之后需要重新配网。确定继续？')) return;
-  if(!confirm('再确认一次：真的要恢复出厂设置吗？')) return;
-  post('/api/factory-reset','').then(function(){
-    toast('正在清除并重启…','ok');setTimeout(function(){location.reload()},11000)});
+function command(url,label,wait){
+  post(url,'').then(function(d){if(!d.success){toast(d.error,'err');return}toast(label,'ok');if(wait){fresh=false;updateControls();setTimeout(function(){location.reload()},wait)}else runPoll()});
 }
-function testPage(){post('/api/testpage','').then(function(d){
-  toast(d.pending?'已提交，设备空闲时执行':'已提交','ok')})}
-function prnReset(){post('/api/printer/reset','').then(function(d){
-  toast(d.pending?'已提交，设备空闲时执行':'已提交','ok')})}
-
+function restart(){if(confirm('确定重启设备？请确认所有打印任务已结束。'))command('/api/restart','设备正在重启…',11000)}
+function factoryReset(){if(confirm('确认恢复出厂设置？这将清除 Wi-Fi 配置和管理员密码，需重新配网。')&&confirm('再次确认：恢复出厂设置不可撤销。'))command('/api/factory-reset','正在恢复出厂设置…',11000)}
+function testPage(){command('/api/testpage','已提交测试页请求，设备空闲时执行。')}
+function prnReset(){if(confirm('确认提交打印机软复位请求？'))command('/api/printer/reset','已提交复位请求，等待设备执行。')}
 function doOta(){
-  var fi=$('fw-file');
-  if(!fi.files||!fi.files[0]){msg('请先选择 .bin 固件文件','#f87171');return}
-  var pw=$('fw-pw').value;
-  var fd=new FormData();
-  // OTA 密码放进 multipart 表单字段，不拼进 URL，避免出现在浏览器历史/日志里。
-  // 必须放在 firmware 字段之前：WebServer 的 multipart 解析器按流顺序处理，
-  // 鉴权要在文件内容开始写入前就能读到。
-  if(pw)fd.append('pw',pw);
-  fd.append('firmware',fi.files[0],fi.files[0].name);
-  var x=new XMLHttpRequest();x.open('POST','/api/ota',true);x.withCredentials=true;
-  x.upload.onprogress=function(e){if(e.lengthComputable){
-    var p=Math.round(e.loaded*100/e.total);$('fw-bar').style.width=p+'%';msg('上传中 '+p+'%','#93a2bd')}};
+  if(localUploading||remoteBusy())return;var f=$('fw-file').files[0],pw=$('fw-pw').value;
+  if(!f||!f.size||!/\.bin$/i.test(f.name)){hint('fw-msg','请选择有效的 .bin 固件文件。','err');return}
+  if(!confirm('确认安装 '+f.name+'？请确认固件适配设备，升级期间禁止断电。'))return;
+  localUploading=true;updateControls();var fd=new FormData();if(pw)fd.append('pw',pw);fd.append('firmware',f,f.name);
+  var x=new XMLHttpRequest();x.open('POST','/api/ota',true);x.withCredentials=true;x.timeout=300000;
+  x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);$('fw-bar').style.width=p+'%';hint('fw-msg','正在传输固件 '+p+'%')}};
+  function fail(t){localUploading=false;hint('fw-msg',t,'err');$('fw-bar').style.width='0%';updateControls();runPoll()}
   x.onload=function(){
-    var ok=false,em='';
-    try{var j=JSON.parse(x.responseText);ok=j.success;em=j.error||''}catch(e){em=x.responseText}
-    if(ok){msg('上传成功，设备正在重启，约 15 秒后自动刷新','#34d399');
-      setTimeout(function(){location.reload()},15000)}
-    else{msg('升级失败：'+em,'#f87171');$('fw-bar').style.width='0%'}
+    var d={};try{d=JSON.parse(x.responseText)}catch(e){}
+    if(x.status>=200&&x.status<300&&d.success){$('fw-pw').value='';hint('fw-msg','安装成功，设备正在重启。约 15 秒后刷新页面。','ok');setTimeout(function(){location.reload()},15000)}
+    else{if(x.status===401)needLogin();fail('升级失败：'+(d.error||'设备未确认安装完成'))}
   };
-  x.onerror=function(){msg('网络错误','#f87171')};
-  x.send(fd);
-  msg('开始上传…','#93a2bd');
+  x.onerror=function(){fail('连接中断，未能确认升级结果。请等待设备恢复连接后检查版本。')};
+  x.ontimeout=x.onerror;x.onabort=x.onerror;x.send(fd);hint('fw-msg','正在开始上传…');
 }
-function msg(t,c){var e=$('fw-msg');e.textContent=t;e.style.color=c}
-
-$('lgPass').addEventListener('keydown',function(e){if(e.key==='Enter')doLogin()});
-pollAuth().then(function(){refresh()});
-setInterval(function(){pollAuth()},20000);
-setInterval(function(){refresh()},2000);
-document.addEventListener('visibilitychange',function(){if(!document.hidden)refresh()});
+runPoll();setInterval(runPoll,2500);
+document.addEventListener('visibilitychange',function(){if(!document.hidden){lastAuth=0;runPoll()}})
 </script>
 </body>
 </html>
@@ -1210,99 +1237,133 @@ void WebUI::_sendPage() {
 }
 
 // ---------------------------------------------------------------
-// 网页 OTA：multipart 上传，边收边写 flash，不占用大内存
+// Online object storage OTA. Writes require custom admin password & same origin.
+bool WebUI::otaOperationBusy() { return g_otaBusy.load() || _objectOta.busy(); }
+
+bool WebUI::_allowDuringUpgrade() {
+  if(!otaOperationBusy()) return true;
+  _server.send(409,"application/json; charset=utf-8",
+    "{\"success\":false,\"error\":\"升级操作进行中，请稍候\"}");
+  return false;
+}
+
+void WebUI::_handleObjectOtaStatus() {
+  if(!_requireAuth(true)) return;
+  auto status=_objectOta.status();
+  String j="{\"configured\":"+String(status.configured?"true":"false");
+  j+=",\"busy\":"+String(status.busy?"true":"false");
+  j+=",\"available\":"+String(status.available?"true":"false");
+  j+=",\"state\":\""+String(status.state)+"\"";
+  j+=",\"currentVersion\":\""+String(FW_VERSION)+"\"";
+  j+=",\"latestVersion\":\""+_jsonEscape(status.latestVersion)+"\"";
+  j+=",\"progress\":"+String(status.progress);
+  j+=",\"message\":\""+_jsonEscape(status.message)+"\"}";
+  _server.sendHeader("Cache-Control","no-store");
+  _server.send(200,"application/json; charset=utf-8",j);
+}
+
+void WebUI::_handleObjectOtaCheck() {
+  if(!_requireAuth()) return;
+  // Unlike ordinary developer switches, OTA never permits anonymous operation.
+#if !AUTH_ENABLED
+  _server.send(403,"application/json","{\"error\":\"online OTA requires authentication\"}"); return;
+#endif
+  String error;
+  bool ok=_objectOta.requestCheck(error);
+  _server.send(ok?202:409,"application/json; charset=utf-8",ok?"{\"success\":true}":
+     "{\"success\":false,\"error\":\""+_jsonEscape(error)+"\"}");
+}
+
+void WebUI::_handleObjectOtaInstall() {
+  if(!_requireAuth()) return;
+#if !AUTH_ENABLED
+  _server.send(403,"application/json","{\"error\":\"online OTA requires authentication\"}"); return;
+#endif
+  String error;
+  bool ok=_objectOta.requestInstall(_server.arg("version"),error);
+  _server.send(ok?202:409,"application/json; charset=utf-8",ok?"{\"success\":true}":
+     "{\"success\":false,\"error\":\""+_jsonEscape(error)+"\"}");
+}
+
+// ---------------------------------------------------------------
+// Manual OTA: keep separate local rescue path, same atomic gate and USB park.
+// This legacy path intentionally accepts administrator-selected local images;
+// the signed production channel does not accept arbitrary URLs or file uploads.
+void WebUI::_finishManualOta() {
+  if(_manualOtaOwnsGate) {
+    otaResumeHardware(_printSvr);
+    _manualOtaOwnsGate=false;
+  }
+}
+
 void WebUI::_handleOtaUpload() {
   HTTPUpload& up = _server.upload();
-
-  if (up.status == UPLOAD_FILE_START) {
-    _otaError = "";
-    _otaRejected = false;
-
-    // 1) 必须已登录，且不是出厂默认密码（默认密码刷机 = 形同虚设）
-    if (!_reqToken().length() || !_auth.validate(_reqToken()) || !_auth.hasCustomPassword()) {
-      _otaRejected = true;
-      _otaError = "未登录或仍在使用出厂默认密码";
-      Serial.println("[OTA] 拒绝：鉴权未通过");
-      return;
+  if(up.status==UPLOAD_FILE_START) {
+    // One authorized app image per HTTP request; don't accept a second file.
+    if(_otaFileSeen) {
+      _otaRejected=true; _otaError="一次只允许上传一个固件文件"; return;
     }
-
-    // 2) config.h 里另外配的 OTA 密码（可选）。表单里 pw 字段排在 firmware 之前，
-    // WebServer::arg() 会查 _postArgs，FILE_START 时已能读到。
-    if (strlen(OTA_PASSWORD) > 0) {
-      if (_server.arg("pw") != String(OTA_PASSWORD)) {
-        _otaRejected = true;
-        _otaError = "密码错误";
-        Serial.println("[OTA] 拒绝：密码错误");
-        return;
-      }
+    _otaFileSeen=true;
+    _otaFileComplete=false;
+    _otaError="";
+    _otaRejected=false;
+    if(!_sameOrigin() || !_reqToken().length() || !_auth.validate(_reqToken()) || !_auth.hasCustomPassword()) {
+      _otaRejected=true; _otaError="未登录、跨站请求或仍在使用出厂默认密码"; return;
     }
-
-    if(_printSvr.channelBusy() || _printer.needsRecovery()) {
-      _otaRejected=true; _otaError="有打印作业或设备待恢复，请空闲后升级"; return;
+    if(strlen(OTA_PASSWORD)>0 && _server.arg("pw")!=String(OTA_PASSWORD)) {
+      _otaRejected=true; _otaError="密码错误"; return;
     }
-    Serial.printf("[OTA] 开始写入: %s\n", up.filename.c_str());
-
-    // 写 flash 前先把打印任务挂起，避免 USB 主机在 flash 操作期间活动导致崩溃
-    otaSuspendPrintTask();
-
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-      _otaError = "Update.begin 失败（分区表不支持 OTA？）";
-      Update.printError(Serial);
-      otaResumePrintTask();
+    if(_objectOta.busy() || _wifi.radioBusy() || _printer.needsRecovery() || _printer.closePending() ||
+       _printSvr.testPageState()==OP_PENDING || _printSvr.resetState()==OP_PENDING || !_printSvr.reserveOta()) {
+      _otaRejected=true; _otaError="有打印作业、网络/升级或维护操作，请空闲后升级"; return;
+    }
+    _manualOtaOwnsGate=true;
+    if(!otaPauseHardware()) {
+      _otaError="USB/打印任务未能安全暂停"; _finishManualOta(); return;
+    }
+    Serial.printf("[OTA] 手动写入: %s\n",up.filename.c_str());
+    if(!Update.begin(UPDATE_SIZE_UNKNOWN,U_FLASH)) {
+      _otaError="无法写入 OTA 分区"; Update.printError(Serial); _finishManualOta();
     }
     return;
   }
 
-  if (_otaRejected || _otaError.length()) return;
-
-  if (up.status == UPLOAD_FILE_WRITE) {
-    // 整个上传过程都挡住了 loop()，这里必须喂狗，否则 WDT 会在中途把板子 reset
+  // Aborted multipart requests may not reach the normal HTTP route.
+  if(up.status==UPLOAD_FILE_ABORTED) {
+    if(_manualOtaOwnsGate) Update.abort();
+    _finishManualOta();
+    _otaFileSeen=false; _otaFileComplete=false; _otaError="上传被中断"; _otaRejected=true;
+    return;
+  }
+  if(_otaRejected || _otaError.length() || !_manualOtaOwnsGate) return;
+  if(up.status==UPLOAD_FILE_WRITE) {
     esp_task_wdt_reset();
-    if (Update.write(up.buf, up.currentSize) != up.currentSize) {
-      _otaError = "写入 flash 失败";
-      Update.printError(Serial);
-      otaResumePrintTask();
+    if(Update.write(up.buf,up.currentSize)!=up.currentSize) {
+      _otaError="写入 flash 失败"; Update.printError(Serial); Update.abort(); _finishManualOta();
     }
-    return;
-  }
+  } else if(up.status==UPLOAD_FILE_END) {
+    _otaFileComplete=true; // defer boot commit until *all* multipart fields parsed
 
-  if (up.status == UPLOAD_FILE_END) {
-    if (!Update.end(true)) {
-      _otaError = "固件校验/结束失败";
-      Update.printError(Serial);
-      otaResumePrintTask();
-    } else {
-      Serial.println("[OTA] 写入完成");
-      // 成功路径目前紧接着会在 _handleOta() 里 ESP.restart()，理论上不恢复也不影响，
-      // 这里仍然补上以保持状态对称：万一以后成功路径不再立即重启，不会漏恢复打印任务。
-      otaResumePrintTask();
-    }
-    return;
-  }
-
-  if (up.status == UPLOAD_FILE_ABORTED) {
-    Update.abort();
-    _otaError = "上传被中断";
-    otaResumePrintTask();
   }
 }
 
 void WebUI::_handleOta() {
-  // v2.9.7：鉴权只在上传回调的 FILE_START 里做；不带文件的 POST 根本不会进回调，
-  // 旧版会直接回 success 并重启 → 局域网内任何人都能无限重启设备。
-  if (!_otaRejected && !_otaError.length() && !Update.isFinished()) {
-    _otaError = "没有收到固件文件";
+  // Reject file-less POST even if a previous upload left Update.isFinished() set.
+  if(!_otaFileSeen || !_otaFileComplete) {
+    if(!_otaError.length()) _otaError="没有收到完整固件文件";
   }
-  if (_otaRejected || _otaError.length()) {
-    otaResumePrintTask();
-    Update.abort();
-    String j = "{\"success\":false,\"error\":\"" + _jsonEscape(_otaError) + "\"}";
-    _server.send(_otaRejected ? 403 : 500, "application/json; charset=utf-8", j);
-    _otaError = "";
-    _otaRejected = false;
+  if(!_otaRejected && !_otaError.length() && _manualOtaOwnsGate && !Update.end(true)) {
+    _otaError="固件校验/结束失败"; Update.printError(Serial);
+  }
+  if(_otaRejected || _otaError.length() || !_manualOtaOwnsGate) {
+    if(_manualOtaOwnsGate) Update.abort();
+    _finishManualOta();
+    String j="{\"success\":false,\"error\":\""+_jsonEscape(_otaError)+"\"}";
+    _server.send(_otaRejected?403:409,"application/json; charset=utf-8",j);
+    _otaError=""; _otaRejected=false; _otaFileSeen=false; _otaFileComplete=false;
     return;
   }
-  _server.send(200, "application/json", "{\"success\":true}");
+  _server.send(200,"application/json","{\"success\":true}");
   delay(400);
   ESP.restart();
 }

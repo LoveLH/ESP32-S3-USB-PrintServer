@@ -73,6 +73,8 @@ public:
   uint32_t networkEpoch() const { return _networkEpoch.load(); }
   bool networkReady() const { return _networkReady.load(); }
   bool channelBusy();
+  bool reserveOta();
+  void releaseOta();
   void setAdmissionPaused(bool paused) { _admissionPaused.store(paused); }
   JobQueue::Snapshot queueSnapshot();
   uint32_t queueExternalJob(const char* clientIP);

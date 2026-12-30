@@ -1,8 +1,10 @@
 # ESP32-S3 WiFi Print Server
 
-**当前代码版本：v2.10.1-dev（未完成真机验收，不是正式发布版）**
+**当前代码版本：v2.10.2-dev（未完成真机验收，不是正式发布版）**
 
-本次重点：HP 真机仍需重启的故障恢复改进，改为 USB Host 链路重连、区分 USB 传输结束与 TCP 确认失败，避免打印机软复位走纸；保留商业化 UI 和对象存储 OTA（默认未配置）。保留 v2.9.8-dev 的多客户端 FIFO、通道独占和断线恢复。详见 [验证清单](tests/acceptance.md) 和 [商业化验收清单](tests/commercial-acceptance.md)。
+本次重点：HP 现场诊断发现 RAW TCP 中断而 USB 重连成功（收到 325034 字节，向 USB 发送 303104 字节）。统一 RAW socket 接收 API，确认对端 EOF 后停止再次读取并完整下发已接收缓冲；保留 TCP errno、丢弃字节数及 EOF/收尾标记诊断。真实 RST 或半截打印流仍可能需要打印机内部恢复，不能声称已经消除全部故障。
+
+上版 HP 恢复改进：改为 USB Host 链路重连、区分 USB 传输结束与 TCP 确认失败，避免打印机软复位走纸；保留商业化 UI 和对象存储 OTA（默认未配置）。保留 v2.9.8-dev 的多客户端 FIFO、通道独占和断线恢复。详见 [验证清单](tests/acceptance.md) 和 [商业化验收清单](tests/commercial-acceptance.md)。
 
 把 USB 打印机变成网络打印机。电脑装原厂驱动走 **Raw 9100**，手机走 **IPP / AirPrint**，
 有 Linux 主机的话还能用 **USB/IP** 让它整机接管。

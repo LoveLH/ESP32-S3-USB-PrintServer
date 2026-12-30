@@ -408,6 +408,10 @@ void WebUI::_handleStatus() {
        ",\"lastBackAgeMs\":" + String(_printSvr.lastBackAge()) +
        ",\"tcpBackpressure\":" + String(_printSvr.getBackpressureCount()) +
        ",\"linkAborts\":" + String(_printSvr.getLinkAbortCount()) +
+       ",\"lastRawErrno\":" + String(_printSvr.lastRawErrno()) +
+       ",\"lastRawDiscarded\":" + String(_printSvr.lastRawDiscarded()) +
+       ",\"lastRawHadEof\":" + String(_printSvr.lastRawHadEof()?"true":"false") +
+       ",\"lastRawHadTail\":" + String(_printSvr.lastRawHadTail()?"true":"false") +
        ",\"usbRxDropped\":" + String(_printer.getRxDropped()) +
        ",\"recoveryAttempts\":" + String(_printer.getRecoveryAttempts()) +
        ",\"usbPending\":" + String(_printer.pendingTransfers()) +

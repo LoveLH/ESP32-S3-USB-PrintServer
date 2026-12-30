@@ -257,7 +257,15 @@ void PrintServer::_doNetworkChange() {
   _seenEpoch=epoch;
   for(auto& w:_waiting) if(w.used) _dropWaiting(w);
   portENTER_CRITICAL(&_chanMux); _jobs.clearPending(); portEXIT_CRITICAL(&_chanMux);
-  if(_owner()==JobQueue::RAW) { ++_linkAborts; _abortJob("WiFi 链路发生变化"); }
+  if(_owner()==JobQueue::RAW) {
+    ++_linkAborts;
+    if(_rawInput.eof) {
+      // All input was accepted before the link changed. Let USB drain
+      // the known complete transport stream; never discard its ring.
+      if(_clientAlive()) _client.stop();
+      _diagnosticFd.store(-1);
+    } else _abortJob("WiFi 链路发生变化");
+  }
   _server.end();
   if(networkReady()) { _server.begin(); _server.setNoDelay(true); }
 }
@@ -270,7 +278,7 @@ void PrintServer::_beginRaw(WaitSlot& w) {
   _currentJob.startTime=millis(); _lastActivityMs=_lastSentMs=_lastBackMs=millis();
   strncpy(_currentJob.clientIP,_client.remoteIP().toString().c_str(),sizeof(_currentJob.clientIP)-1);
   _resetJobBytes(); _rxPending=_rxOffset=0; _rawHead=_rawTail=_rawUsed=0;
-  _usbTouched=_peerEof=_finishSuccess=false; _usbBoundarySent=_finishTailWritten=false; _rawRxDropped=_printer.getRxDropped();
+  _usbTouched=_finishSuccess=false; _rawInput.reset(); _rawErrno=0; _usbBoundarySent=_finishTailWritten=false; _rawRxDropped=_printer.getRxDropped();
   _finStage=FIN_IDLE; _closeSentMs=0;
   Serial.printf("[Print] RAW 作业开始 %s\n",_currentJob.clientIP);
 }
@@ -282,11 +290,13 @@ void PrintServer::_serviceQueue() {
       _dropWaiting(w); continue;
     }
     if(!w.ticket) {
-      int avail=w.client.available();
-      if(avail>0) {
+      uint8_t probe=0;
+      int n=lwip_recv(w.client.fd(),&probe,1,MSG_PEEK|MSG_DONTWAIT);
+      auto kind=classifyRawRead(n,n<0?errno:0);
+      if(kind==RawRead::Data) {
         w.ticket=_enqueue(JobQueue::RAW,w.client.remoteIP().toString().c_str());
         if(!w.ticket) { ++_rejectedCount; _dropWaiting(w); }
-      } else if(!w.client.connected()) _dropWaiting(w);
+      } else if(kind==RawRead::Eof || kind==RawRead::Fatal) _dropWaiting(w);
     }
   }
   // Do not accept another socket if there is no bounded waiting slot.
@@ -320,15 +330,18 @@ void PrintServer::_serviceQueue() {
 void PrintServer::task() {
   _doNetworkChange();
   _runPendingOps();
-  if(!networkReady() || !_buffer) return;
-  if(!_server) { if(millis()-_lastListenTry>=1000) { _lastListenTry=millis(); _server.begin(); _server.setNoDelay(true); } if(!_server) return; }
+  if(!_buffer) return;
+  if(networkReady() && !_server && millis()-_lastListenTry>=1000) {
+    _lastListenTry=millis(); _server.begin(); _server.setNoDelay(true);
+  }
+  if((!networkReady() || !_server) && !(_owner()==JobQueue::RAW && _rawInput.eof)) return;
   if(_finStage!=FIN_IDLE) _runFinish();
   if(_owner()==JobQueue::RAW && _finStage==FIN_IDLE) {
     _handleClient();
     if(_owner()==JobQueue::RAW && _finStage==FIN_IDLE) {
       unsigned long now=millis(), idle=now-_lastActivityMs;
       unsigned long backIdle=now-_lastBackMs; if(backIdle<idle) idle=backIdle;
-      if(!_rawUsed && rawCanFinish(_currentJob.bytesReceived,_currentJob.bytesSent,_peerEof,_client.available(),idle,JOB_DATA_IDLE_END_MS,networkReady())) {
+      if(!_rawUsed && rawCanFinish(_currentJob.bytesReceived,_currentJob.bytesSent,_rawInput.eof,_rawInput.quiet?0:1,idle,JOB_DATA_IDLE_END_MS,networkReady()||_rawInput.eof)) {
         _finishJobSuccess();
       } else if(now-_currentJob.startTime>JOB_MAX_DURATION_MS || idle>JOB_IDLE_TIMEOUT_MS ||
                  now-_lastSentMs>JOB_TX_STALL_MS) {
@@ -337,7 +350,7 @@ void PrintServer::task() {
     }
   }
   // Allow queued connections even while another job owns USB.
-  _serviceQueue();
+  if(networkReady() && _server) _serviceQueue();
   // When there is no owner, drain only a bounded amount of unsolicited USB status.
   if(_owner()==JobQueue::NONE && _rxScratch) {
     for(int i=0;i<8 && _printer.readData(_rxScratch,RX_SCRATCH)>0;++i) {}
@@ -391,23 +404,33 @@ size_t PrintServer::_pumpBackToClient() {
   return total;
 }
 void PrintServer::_handleClient() {
-  if(!_clientAlive()) { _abortJob("TCP 连接丢失"); return; }
+  if(!_rawInput.eof && !_clientAlive()) { _rawErrno=EBADF; _abortJob("TCP 连接丢失"); return; }
   _pumpBackToClient();
   if(_printer.getRxDropped()!=_rawRxDropped) { _abortJob("USB 回读溢出"); return; }
-  // PSRAM ring decouples receive and USB progress within bounded storage.
-  // Never consume more TCP bytes once the ring fills; lwIP window supplies backpressure.
-  for(int i=0;i<4 && !_peerEof && _rawUsed<_bufferSize;++i) {
-    int avail=_client.available(); if(avail<=0) break;
-    size_t want=szmin((size_t)avail,szmin((size_t)PRINT_CHUNK,
-      szmin(_bufferSize-_rawUsed,_bufferSize-_rawHead)));
-    int n=_client.read(_buffer+_rawHead,want);
-    if(n<0 || (size_t)n>want) { _abortJob("TCP 读取失败"); return; }
-    if(!n) break;
+  // Use only lwIP recv for RAW reads; WiFiClient's own receive buffer
+  // and availability checks must not consume, close or mask this socket.
+  // After a clean EOF, drain the PSRAM ring without further reads/probes.
+  for(int i=0;i<4 && _rawInput.mayRead() && _rawUsed<_bufferSize;++i) {
+    size_t want=szmin((size_t)PRINT_CHUNK,
+      szmin(_bufferSize-_rawUsed,_bufferSize-_rawHead));
+    int n=lwip_recv(_clientFd(),_buffer+_rawHead,want,MSG_DONTWAIT);
+    int err=n<0?errno:0;
+    auto kind=_rawInput.observe(n,err);
+    if(kind==RawRead::Fatal) {
+      _rawErrno=err;
+      _abortJob("TCP 读取异常 (errno "+String(err)+")"); return;
+    }
+    if(kind==RawRead::Eof) {
+      if(!_currentJob.bytesReceived) { _closeRaw(); return; }
+      break;
+    }
+    if(kind!=RawRead::Data) break;
+    if((size_t)n>want) { _abortJob("TCP 读取长度非法"); return; }
     _currentJob.bytesReceived+=(size_t)n; _lastActivityMs=millis();
     _noteHead(_buffer+_rawHead,n); _noteTail(_buffer+_rawHead,n);
     _rawHead=(_rawHead+(size_t)n)%_bufferSize; _rawUsed+=(size_t)n;
   }
-  if(!_clientAlive() || networkEpoch()!=_seenEpoch || !networkReady()) {
+  if(!_rawInput.eof && (!_clientAlive() || networkEpoch()!=_seenEpoch || !networkReady())) {
     _abortJob("网络连接中断"); return;
   }
   if(_rawUsed) {
@@ -421,20 +444,10 @@ void PrintServer::_handleClient() {
     _rawTail=(_rawTail+n)%_bufferSize; _rawUsed-=n;
     _lastActivityMs=_lastSentMs=millis();
     _pumpBackToClient();
-    if(networkEpoch()!=_seenEpoch || !networkReady()) { _abortJob("网络中断"); return; }
+    if(!_rawInput.eof && (networkEpoch()!=_seenEpoch || !networkReady())) { _abortJob("网络中断"); return; }
     yield();
   }
-  // NetworkClient.connected() alone is not a reliable EOF detector in core 3.3.10.
-  if(_client.available()==0 && _clientAlive()) {
-    uint8_t b;
-    int rc=lwip_recv(_clientFd(),&b,1,MSG_PEEK|MSG_DONTWAIT);
-    if(rc==0) {
-      _peerEof=true;
-      if(!_currentJob.bytesReceived) _closeRaw();
-    } else if(rc<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) {
-      _abortJob("TCP 连接异常");
-    }
-  } else if(!_clientAlive()) _abortJob("TCP 连接断开");
+
 }
 
 // --- 作业头/尾字节跟踪 ------------------------------------------
@@ -525,11 +538,16 @@ void PrintServer::_abortJob(const String& reason) {
   if(_owner()!=JobQueue::RAW) return;
   if(_currentJob.bytesReceived || _usbTouched) {
     ++_failedJobs;
+    _lastRawErrno.store(_rawErrno);
+    _lastRawDiscarded.store(_currentJob.bytesReceived>_currentJob.bytesSent?
+        _currentJob.bytesReceived-_currentJob.bytesSent:0);
+    _lastRawHadEof.store(_rawInput.eof);
+    _lastRawHadTail.store(_jobSelfTerminated());
     snprintf(_lastJob,sizeof(_lastJob),"失败/中断：%s",reason.c_str());
     // TCP acknowledgement/peer connection can fail after the selected job
     // boundary and all USB data have already been sent. Do NOT reset a device
     // still physically printing a complete document.
-    bool boundarySent=usbBoundaryComplete(_usbBoundarySent,_peerEof,
+    bool boundarySent=usbBoundaryComplete(_usbBoundarySent,_rawInput.eof,
         _currentJob.bytesReceived,_currentJob.bytesSent,_rawUsed,_finNeedFf);
     if(needsUsbRecovery(_usbTouched,boundarySent)) _printer.markInterrupted();
   }
@@ -559,12 +577,31 @@ void PrintServer::_startFinish(bool ff) {
 }
 void PrintServer::_runFinish() {
   unsigned long now=millis(), elapsed=now-_finStartMs;
-  // The Raw idle timer is a compatibility heuristic, not an actual end-of-file.
-  // If bytes arrive before FIN and no extra tail was written, keep streaming.
-  if (resumeProvisionalFinish(_peerEof,_finishTailWritten,_finStage==FIN_CLOSE,
-                              _clientAlive()?_client.available():0)) {
-    _finStage=FIN_IDLE; _finNeedFf=false; _usbBoundarySent=false;
-    _lastActivityMs=now; return;
+  // Only provisional (idle-derived) boundaries are probed. A real
+  // EOF is sticky, even when the peer closes its read side later.
+  if (_rawInput.mayRead() && _clientAlive()) {
+    uint8_t probe=0;
+    int n=lwip_recv(_clientFd(),&probe,1,MSG_PEEK|MSG_DONTWAIT);
+    int err=n<0?errno:0;
+    auto kind=_rawInput.observe(n,err);
+    if(kind==RawRead::Fatal) {
+      _rawErrno=err;
+      _abortJob("TCP 收尾连接异常 (errno "+String(err)+")"); return;
+    }
+    if(kind==RawRead::Retry) {
+      if(now-_finHardStartMs>=2000) {
+        _rawErrno=err; _abortJob("TCP 收尾重试超时");
+      }
+      return;
+    }
+    if(kind==RawRead::Data) {
+      if(resumeProvisionalFinish(_rawInput.eof,_finishTailWritten,_finStage==FIN_CLOSE,1)) {
+        _finStage=FIN_IDLE; _finNeedFf=false; _usbBoundarySent=false;
+        _lastActivityMs=now; return;
+      }
+      _usbBoundarySent=false;
+      _abortJob("收尾后仍收到打印数据，作业未完整"); return;
+    }
   }
   switch(_finStage) {
     case FIN_PUMP: {
@@ -594,15 +631,15 @@ void PrintServer::_runFinish() {
       }
       _closeClient(); break;
     case FIN_CLOSE:
-      if(_clientAlive() && !_peerEof && _client.available()>0) {
-        _usbBoundarySent=false; _abortJob("FIN 后仍收到打印数据，作业未完整"); return;
-      }
       _releaseClientIfDue(); break;
     default: _abortJob("非法收尾状态"); break;
   }
 }
 void PrintServer::_closeClient() {
-  if(!_clientAlive() || lwip_shutdown(_clientFd(),SHUT_WR)!=0) { _abortJob("TCP FIN 发送失败"); return; }
+  if(!_clientAlive() || lwip_shutdown(_clientFd(),SHUT_WR)!=0) {
+    _rawErrno=_clientAlive()?errno:EBADF;
+    _abortJob("TCP FIN 发送失败 (errno "+String(_rawErrno)+")"); return;
+  }
   _closeSentMs=millis(); if(!_closeSentMs) _closeSentMs=1;
   _finStage=FIN_CLOSE;
 }

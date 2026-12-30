@@ -8,6 +8,7 @@
 #include "usb_printer.h"
 #include "config.h"
 #include "job_queue.h"
+#include "raw_socket_policy.h"
 #include <atomic>
 
 // 注意 clientIP / 最后一笔作业描述都是定长 char[] 而不是 String：
@@ -92,6 +93,10 @@ public:
   int diagnosticFd() const { return _diagnosticFd.load(); }
   uint32_t getBackpressureCount() const { return _backpressure.load(); }
   uint32_t getLinkAbortCount() const { return _linkAborts.load(); }
+  int lastRawErrno() const { return _lastRawErrno.load(); }
+  uint32_t lastRawDiscarded() const { return _lastRawDiscarded.load(); }
+  bool lastRawHadEof() const { return _lastRawHadEof.load(); }
+  bool lastRawHadTail() const { return _lastRawHadTail.load(); }
 
 private:
   struct OpSlot {
@@ -123,7 +128,12 @@ private:
   size_t _rxPending=0, _rxOffset=0;
   size_t _rawHead=0,_rawTail=0,_rawUsed=0;
   unsigned long _lastBackMs=0, _finHardStartMs=0, _lastListenTry=0;
-  bool _usbTouched=false, _peerEof=false, _finishSuccess=false;
+  bool _usbTouched=false, _finishSuccess=false;
+  RawInputState _rawInput;
+  int _rawErrno=0;
+  std::atomic<int> _lastRawErrno{0};
+  std::atomic<uint32_t> _lastRawDiscarded{0};
+  std::atomic<bool> _lastRawHadEof{false}, _lastRawHadTail{false};
   bool _usbBoundarySent=false, _finishTailWritten=false;
   uint32_t _rawRxDropped=0;
   void _serviceQueue();

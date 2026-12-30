@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <atomic>
+#include "usb_recovery_policy.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include "usb/usb_host.h"
@@ -90,7 +91,12 @@ public:
                 uint32_t timeoutMs = USB_XFER_TIMEOUT_MS);
   // 从 Bulk IN 端点取回打印机的应答（非阻塞，立刻返回已有字节数；无数据返回 0）
   int  readData(uint8_t* buf, size_t maxLen);
-  bool softReset();
+  // Reconnect USB Host only; called by scheduler with exclusive maintenance ownership.
+  bool requestLinkRecovery(bool manual);
+  bool automaticRecoveryDue() const;
+  UsbRecoveryState linkRecoveryState() const { return _linkRecoveryState.load(); }
+  const char* linkRecoveryText() const;
+  int linkRecoveryError() const { return _linkRecoveryError.load(); }
 
   // 故障自愈：打印机被半截作业卡住时会一直 NAK 批量 OUT（以往只能人工断电）。
   // 这里做三件事：清端点 HALT → EP0 上发打印机类 SOFT_RESET → 下发收尾序列。
@@ -100,9 +106,8 @@ public:
   // 能不能用固件自带的纯文本测试页（主机型一律 false，见 Q_NO_TEXT_TESTPAGE）
   bool textTestPageSupported() const;
 
-  bool recover();
   // A failed/partial job may have reached the printer. Never replay it blindly.
-  void markInterrupted() { _needsRecovery.store(true); }
+  void markInterrupted();
   bool needsRecovery() const { return _needsRecovery.load(); }
   uint32_t getRxDropped() const { return _rxDropped.load(); }
   unsigned getRecoveryAttempts() const { return _recoveryAttempts.load(); }
@@ -143,7 +148,6 @@ public:
   bool wantsZlp() const;         // 要不要补零长度包
   bool ctrlAllowed() const;      // 能不能发控制传输（Device ID / 字符串描述符 / 端口状态）
   bool bidirAllowed() const;     // 要不要回读 Bulk IN
-  bool failRecoverAllowed() const;  // 打印机拒收时允不允许尝试自愈
 
   const UsbInfo&     getUsbInfo() const { return _ui; }
   const PrinterInfo& getPrinterInfo() const { return _pi; }   // 仅 USB 任务内部使用
@@ -281,10 +285,13 @@ private:
   std::atomic<bool> _needsRecovery{false};
   std::atomic<unsigned> _recoveryAttempts{0};
   std::atomic<uint32_t> _rxDropped{0};
-  unsigned long _nextRecoveryMs=0;
-  bool _recoverySeen=false;
-  uint8_t       _recoverTrigger;   // 距上次自愈又累计了多少次无回调
-  uint8_t       _recoverInJob;     // 本次作业已经自愈过几次（防止对已死的机器反复空等）
+  std::atomic<uint32_t> _nextRecoveryMs{0};
+  std::atomic<UsbRecoveryState> _linkRecoveryState{UsbRecoveryState::Idle};
+  std::atomic<int> _linkRecoveryError{0};
+  uint32_t _linkPhaseSince=0, _lastEnumProbe=0;
+  bool _recoveryDrainFailed=false; // USB task only
+  PrinterInfo _recoveryIdentity;
+  uint16_t _recoveryVid=0, _recoveryPid=0;
   uint32_t      _recoverCount;     // 自愈尝试次数
   uint32_t      _recoverOk;        // 自愈后确实又能写进去的次数
   // OTA 期间断开设备的请求/完成标志（由 USB 任务自己处理，见 requestCloseForOta）
@@ -295,11 +302,9 @@ private:
   // stOut 返回 USB 传输状态（用于错误提示）。调用者必须已持有 _usbLock。
   bool _writeChunk(const uint8_t* data, size_t len, size_t& sentOut,
                    int& stOut, uint32_t waitMs);
-  // 打印机类软复位（走 EP0，不碰批量管道）。调用者必须已持有 _usbLock。
-  // 遵守 Q_NO_CTRL；软件超时后保留请求直到完成，不得强行 free 或绕过挂起守卫。
-  bool _classSoftResetLocked();
-  // 自愈主流程。调用者必须已持有 _usbLock（sendData 在持锁途中调用）。
-  bool _recoverLocked();
+  // USB task owns the asynchronous root-port recovery and all driver calls.
+  void _serviceLinkRecovery();
+  void _finishLinkRecovery(bool ok, int error);
   void _startInStream();
   void _stopInStream();
   void _onInDone(usb_transfer_t* t);
@@ -327,7 +332,7 @@ private:
   bool _sendZlp();
   void _parseDeviceId();
   // 统一解析制造商 / 型号（通用优先级，详见 usb_printer.cpp 顶部注释）
-  void _resolveIdentity();
+  void _resolveIdentity(bool skipControl=false);
   void _pollStatusIfNeeded();
   void _clearDeviceInfo();
   String _guessVendor(uint16_t vid);

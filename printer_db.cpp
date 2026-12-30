@@ -73,7 +73,7 @@ static const PrinterProfile PROFILES[] = {
   //    （03F0:622A 实测：每次首发即 `USB 传输失败 status=0`，30 秒内收不到任何回调）。
   //    现象是打印任务没有一个字节能进打印机。怀疑这类主机型/GDI 机型固件缓冲很小，
   //    持续挂着的 IN 请求会把它拖住。先整族关掉回读保住"能打"，后续逐机型甄别。
-  {0x03F0, PID_ANY, nullptr, Q_NO_ESC_RESET | Q_VENDOR_IFACE | Q_NO_BIDIR},
+  {0x03F0, PID_ANY, nullptr, Q_NO_ESC_RESET | Q_VENDOR_IFACE | Q_NO_BIDIR | Q_NO_TEXT_TESTPAGE},
 
   // ---- Brother ----------------------------------------------------------
   {0x04F9, PID_ANY, nullptr, 0},

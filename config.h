@@ -14,7 +14,7 @@
 //            不需要理解任何页面语言，GDI / 主机型打印机同样可用。
 // ============================================================
 
-#define FW_VERSION "2.10.0-dev"
+#define FW_VERSION "2.10.1-dev"
 
 //  兼容性说明（v2.4.0）：
 //   打印数据全程透明转发，固件不理解任何页面描述语言，因此
@@ -48,18 +48,14 @@
 #define PRINT_BUFFER_SIZE         (256 * 1024)// PSRAM 缓冲
 #define STATUS_POLL_MS            2000        // IEEE1284 端口状态轮询间隔
 
-// --- USB 故障自愈 ---
-// 打印机被半截作业卡住时会一直 NAK 批量 OUT，以往只能人工断电。这里让固件
-// 自己先尝试拉回来：清端点 HALT → EP0 上发打印机类 SOFT_RESET → 下发
-// "UEL + @PJL EOJ + UEL + PCL 复位"收尾序列（详见 usb_printer.cpp 的注释）。
-#define USB_RECOVER_ENABLED       1       // 1 = 启用自动自愈
-// ⚠️ 必须保持 1！sendData() 里某一块写失败后会立刻 break 结束本次作业，
-// 所以"连续 2 次"在同一份作业里永远凑不满 —— 阈值设成 2 的结果是
-// 第一次失败的作业必然被牺牲，要等 Windows 重发下一个作业才自愈。
-#define USB_RECOVER_AFTER         1       // 连续几次"传输无回调"就触发一次自愈
-#define USB_RECOVER_MAX_PER_JOB   2       // 单份作业最多自愈几次（防止对已死的机器反复空等）
-#define USB_RECOVER_MAX_WAIT_MS   1200    // 自愈各步骤的等待上限（要短，别再把任务堵死）
-#define USB_RECOVER_RETRY         0       // 自愈后是否原地重试刚才失败的那块数据
+// --- USB 故障恢复：仅重连 USB Host 链路，不向打印机发送软复位或任何打印字节 ---
+#define USB_RECOVER_ENABLED       1
+#define USB_RECOVER_MAX_PER_JOB   2       // 单次故障最多两次自动重连，手动重连可随后重试
+#define USB_RECOVERY_BACKOFF_MS   5000UL
+#define USB_RECOVERY_OFF_MS       500UL
+#define USB_RECOVERY_DRAIN_MS     6000UL
+#define USB_RECOVERY_ENUM_MS      15000UL
+#define USB_RECOVER_RETRY         0       // 禁止重放不确定的 USB 数据块
 
 // 控制性小写入（ESC @ 复位、换页符 FF）的单块等待上限。
 // 这类写入只有 1~2 个字节，打印机若连它都不收，说明已经死了 —— 等 30 秒

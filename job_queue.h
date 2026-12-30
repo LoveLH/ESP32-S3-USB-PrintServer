@@ -31,6 +31,13 @@ public:
     active_ = {}; active_.owner = owner; active_.since = now; copyPeer(active_.peer,peer);
     return true;
   }
+  // Recovery is necessary to make queued jobs serviceable. Allow maintenance
+  // to own the idle channel without discarding or leapfrogging actual jobs.
+  bool reserveRecovery(uint32_t now) {
+    if (active_.owner != NONE) return false;
+    active_ = {}; active_.owner = MAINTENANCE; active_.since = now;
+    copyPeer(active_.peer,"usb-recover"); return true;
+  }
   bool release(Owner owner) {
     if (owner == NONE || active_.owner != owner) return false;
     active_ = {}; return true;

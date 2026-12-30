@@ -102,6 +102,7 @@ private:
   OpSlot           _resetOp;
   SemaphoreHandle_t _opLock;   // 保护上面两个 slot 跨任务访问
   void _runPendingOps();
+  bool _recoveringUsb=false;
 
 private:
   UsbPrinter& _printer;
@@ -123,6 +124,7 @@ private:
   size_t _rawHead=0,_rawTail=0,_rawUsed=0;
   unsigned long _lastBackMs=0, _finHardStartMs=0, _lastListenTry=0;
   bool _usbTouched=false, _peerEof=false, _finishSuccess=false;
+  bool _usbBoundarySent=false, _finishTailWritten=false;
   uint32_t _rawRxDropped=0;
   void _serviceQueue();
   void _dropWaiting(WaitSlot& w);

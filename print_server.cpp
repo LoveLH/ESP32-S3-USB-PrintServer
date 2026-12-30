@@ -113,19 +113,21 @@ String PrintServer::resetMsg() {
 // ---------------------------------------------------------------
 uint32_t PrintServer::_enqueue(JobQueue::Owner owner,const char* peer) {
   portENTER_CRITICAL(&_chanMux);
-  uint32_t id = _networkReady.load() && !g_otaBusy ? _jobs.enqueue(owner,peer,millis()) : 0;
+  bool exhausted=_printer.needsRecovery() && _printer.linkRecoveryState()==UsbRecoveryState::Failed &&
+                 _printer.getRecoveryAttempts()>=USB_RECOVER_MAX_PER_JOB;
+  uint32_t id = _networkReady.load() && !g_otaBusy && !exhausted ? _jobs.enqueue(owner,peer,millis()) : 0;
   portEXIT_CRITICAL(&_chanMux);
   return id;
 }
 bool PrintServer::_acquire(uint32_t id, JobQueue::Owner owner) {
   portENTER_CRITICAL(&_chanMux);
-  bool ok = _networkReady.load() && !_admissionPaused.load() && !g_otaBusy && _jobs.acquire(id,owner);
+  bool ok = _networkReady.load() && !_admissionPaused.load() && !g_otaBusy && _printer.isReady() && _jobs.acquire(id,owner);
   portEXIT_CRITICAL(&_chanMux);
   return ok;
 }
 bool PrintServer::_exclusive(JobQueue::Owner owner,const char* peer) {
   portENTER_CRITICAL(&_chanMux);
-  bool ok = !g_otaBusy && (owner==JobQueue::MAINTENANCE || (_networkReady.load() && !_admissionPaused.load())) && _jobs.exclusive(owner,peer,millis());
+  bool ok = !g_otaBusy && (owner==JobQueue::MAINTENANCE || (_printer.isReady() && _networkReady.load() && !_admissionPaused.load())) && _jobs.exclusive(owner,peer,millis());
   portEXIT_CRITICAL(&_chanMux); return ok;
 }
 void PrintServer::_release(JobQueue::Owner owner) {
@@ -192,26 +194,46 @@ void PrintServer::_runPendingOps() {
     doTest=_testPageOp.state==OP_PENDING; doReset=_resetOp.state==OP_PENDING;
     xSemaphoreGive(_opLock);
   }
-  if(!doTest && !doReset) return;
-  if(_owner()!=JobQueue::NONE) return;
-  // Explicit reset may recover a fault while clients are queued. Fail those
-  // pending connections rather than letting maintenance jump ahead silently.
-  if(doReset && !_printer.isReady()) {
-    portENTER_CRITICAL(&_chanMux); _jobs.clearPending(); portEXIT_CRITICAL(&_chanMux);
-  }
-  if(!_exclusive(JobQueue::MAINTENANCE,"local")) return;
-  if(doReset) {
-    bool ok=_printer.softReset();
-    String m=ok?String("打印机已软复位"):_printer.getLastError();
-    if(_opLock && xSemaphoreTake(_opLock,pdMS_TO_TICKS(50))==pdTRUE) {
-      _resetOp.msg=m; _resetOp.state=ok?OP_OK:OP_FAIL; xSemaphoreGive(_opLock);
+  if (_recoveringUsb) {
+    auto st=_printer.linkRecoveryState();
+    if (recoveryActive(st)) return;
+    _recoveringUsb=false;
+    _release(JobQueue::MAINTENANCE);
+    if (doReset && _opLock && xSemaphoreTake(_opLock,pdMS_TO_TICKS(50))==pdTRUE) {
+      bool ok=st==UsbRecoveryState::Success && _printer.isReady();
+      _resetOp.msg=ok?"USB 链路已重新连接（未发送软复位/打印数据）":_printer.getStallReason();
+      _resetOp.state=ok?OP_OK:OP_FAIL; xSemaphoreGive(_opLock);
+      doReset=false;
+    }
+    // After bounded automatic recovery, fail waiting sockets explicitly; never
+    // leave an infinite pending queue blocking a manual reconnect.
+    if (_printer.needsRecovery() && _printer.getRecoveryAttempts()>=USB_RECOVER_MAX_PER_JOB) {
+      portENTER_CRITICAL(&_chanMux); _jobs.clearPending(); portEXIT_CRITICAL(&_chanMux);
     }
   }
-  if(doTest) {
-    bool ok=printTestPage();
-    if(_opLock && xSemaphoreTake(_opLock,pdMS_TO_TICKS(50))==pdTRUE) {
-      _testPageOp.msg=_lastJob; _testPageOp.state=ok?OP_OK:OP_FAIL; xSemaphoreGive(_opLock);
+  if (_owner()!=JobQueue::NONE) return;
+  if (doReset || _printer.automaticRecoveryDue()) {
+    // Never reset an active USB owner. Waiting jobs may keep their FIFO tickets
+    // during a reconnect, and are not transmitted until a fresh enumeration.
+    portENTER_CRITICAL(&_chanMux);
+    bool reserved=!g_otaBusy && _jobs.reserveRecovery(millis());
+    portEXIT_CRITICAL(&_chanMux);
+    if(reserved) {
+      if(_printer.requestLinkRecovery(doReset)) {
+        _recoveringUsb=true;
+        return;
+      }
+      _release(JobQueue::MAINTENANCE);
+      if(doReset && _opLock && xSemaphoreTake(_opLock,pdMS_TO_TICKS(50))==pdTRUE) {
+        _resetOp.msg="USB Host 暂不可重连，请检查设备状态"; _resetOp.state=OP_FAIL;
+        xSemaphoreGive(_opLock);
+      }
     }
+  }
+  if (!doTest || !_exclusive(JobQueue::MAINTENANCE,"local")) return;
+  bool ok=printTestPage();
+  if(_opLock && xSemaphoreTake(_opLock,pdMS_TO_TICKS(50))==pdTRUE) {
+    _testPageOp.msg=_lastJob; _testPageOp.state=ok?OP_OK:OP_FAIL; xSemaphoreGive(_opLock);
   }
   _release(JobQueue::MAINTENANCE);
 }
@@ -248,7 +270,7 @@ void PrintServer::_beginRaw(WaitSlot& w) {
   _currentJob.startTime=millis(); _lastActivityMs=_lastSentMs=_lastBackMs=millis();
   strncpy(_currentJob.clientIP,_client.remoteIP().toString().c_str(),sizeof(_currentJob.clientIP)-1);
   _resetJobBytes(); _rxPending=_rxOffset=0; _rawHead=_rawTail=_rawUsed=0;
-  _usbTouched=_peerEof=_finishSuccess=false; _rawRxDropped=_printer.getRxDropped();
+  _usbTouched=_peerEof=_finishSuccess=false; _usbBoundarySent=_finishTailWritten=false; _rawRxDropped=_printer.getRxDropped();
   _finStage=FIN_IDLE; _closeSentMs=0;
   Serial.printf("[Print] RAW 作业开始 %s\n",_currentJob.clientIP);
 }
@@ -504,10 +526,11 @@ void PrintServer::_abortJob(const String& reason) {
   if(_currentJob.bytesReceived || _usbTouched) {
     ++_failedJobs;
     snprintf(_lastJob,sizeof(_lastJob),"失败/中断：%s",reason.c_str());
-    // If the full stream and any required tail already left USB, a lost TCP FIN
-    // is an uncertain acknowledgement, not a reason to reset a printing device.
-    bool boundarySent=(_finStage==FIN_SHUT_WR || _finStage==FIN_CLOSE) &&
-                      _currentJob.bytesSent==_currentJob.bytesReceived && !_finNeedFf;
+    // TCP acknowledgement/peer connection can fail after the selected job
+    // boundary and all USB data have already been sent. Do NOT reset a device
+    // still physically printing a complete document.
+    bool boundarySent=usbBoundaryComplete(_usbBoundarySent,_peerEof,
+        _currentJob.bytesReceived,_currentJob.bytesSent,_rawUsed,_finNeedFf);
     if(needsUsbRecovery(_usbTouched,boundarySent)) _printer.markInterrupted();
   }
   _closeRaw(true);
@@ -519,7 +542,7 @@ void PrintServer::_closeRaw(bool resetSocket) {
   }
   _diagnosticFd.store(-1); _closeSentMs=0; _finStage=FIN_IDLE;
   _finNeedFf=false; _rxPending=_rxOffset=0; _rawHead=_rawTail=_rawUsed=0;
-  _currentJob.active=false; _usbTouched=false;
+  _currentJob.active=false; _usbTouched=false; _usbBoundarySent=false; _finishTailWritten=false;
   _release(JobQueue::RAW); // only after socket and finish state are gone
 }
 void PrintServer::_completeRaw(bool success) {
@@ -531,10 +554,18 @@ void PrintServer::_completeRaw(bool success) {
   } else _abortJob("收尾失败");
 }
 void PrintServer::_startFinish(bool ff) {
-  _finNeedFf=ff; _finHardStartMs=_finStartMs=millis(); _finStage=FIN_PUMP;
+  _finNeedFf=ff; _usbBoundarySent=!ff; _finishTailWritten=false;
+  _finHardStartMs=_finStartMs=millis(); _finStage=FIN_PUMP;
 }
 void PrintServer::_runFinish() {
   unsigned long now=millis(), elapsed=now-_finStartMs;
+  // The Raw idle timer is a compatibility heuristic, not an actual end-of-file.
+  // If bytes arrive before FIN and no extra tail was written, keep streaming.
+  if (resumeProvisionalFinish(_peerEof,_finishTailWritten,_finStage==FIN_CLOSE,
+                              _clientAlive()?_client.available():0)) {
+    _finStage=FIN_IDLE; _finNeedFf=false; _usbBoundarySent=false;
+    _lastActivityMs=now; return;
+  }
   switch(_finStage) {
     case FIN_PUMP: {
       size_t moved=_pumpBackToClient();
@@ -549,8 +580,10 @@ void PrintServer::_runFinish() {
       bool need=_finNeedFf; _finNeedFf=false; // never emit a duplicate FF
       if(need) {
         const uint8_t ff=0x0C;
-        if(_printer.sendData(&ff,1,CTRL_WRITE_TIMEOUT_MS)!=1) { _abortJob("收尾发送失败"); return; }
+        if(_printer.sendData(&ff,1,CTRL_WRITE_TIMEOUT_MS)!=1) { _usbBoundarySent=false; _abortJob("收尾发送失败"); return; }
+        _finishTailWritten=true;
       }
+      _usbBoundarySent=true;
       _finStartMs=millis(); _finHardStartMs=_finStartMs; _finStage=FIN_SHUT_WR; break;
     }
     case FIN_SHUT_WR:
@@ -561,6 +594,9 @@ void PrintServer::_runFinish() {
       }
       _closeClient(); break;
     case FIN_CLOSE:
+      if(_clientAlive() && !_peerEof && _client.available()>0) {
+        _usbBoundarySent=false; _abortJob("FIN 后仍收到打印数据，作业未完整"); return;
+      }
       _releaseClientIfDue(); break;
     default: _abortJob("非法收尾状态"); break;
   }

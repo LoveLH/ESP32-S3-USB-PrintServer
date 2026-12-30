@@ -1,8 +1,8 @@
 # ESP32-S3 WiFi Print Server
 
-**当前代码版本：v2.10.0-dev（未完成真机验收，不是正式发布版）**
+**当前代码版本：v2.10.1-dev（未完成真机验收，不是正式发布版）**
 
-本次重点：面向普通用户的自适应管理后台，以及基于 HTTPS 对象存储的签名固件升级通道（默认未配置）。保留 v2.9.8-dev 的多客户端 FIFO、通道独占和断线恢复。详见 [验证清单](tests/acceptance.md) 和 [商业化验收清单](tests/commercial-acceptance.md)。
+本次重点：HP 真机仍需重启的故障恢复改进，改为 USB Host 链路重连、区分 USB 传输结束与 TCP 确认失败，避免打印机软复位走纸；保留商业化 UI 和对象存储 OTA（默认未配置）。保留 v2.9.8-dev 的多客户端 FIFO、通道独占和断线恢复。详见 [验证清单](tests/acceptance.md) 和 [商业化验收清单](tests/commercial-acceptance.md)。
 
 把 USB 打印机变成网络打印机。电脑装原厂驱动走 **Raw 9100**，手机走 **IPP / AirPrint**，
 有 Linux 主机的话还能用 **USB/IP** 让它整机接管。
@@ -266,7 +266,7 @@ sudo usbip attach -r 192.168.1.50 -b 1-3 # 打印机出现在本地 lsusb
 | 页签 | 内容 |
 |---|---|
 | **概览** | 打印机状态、作业、等待队列与取消、通道及收尾状态、累计统计 |
-| **打印机** | USB 链路全量信息（VID:PID、接口、协议、端点、包长、是否 IPP-over-USB、重枚举次数）、Device ID、序列号；测试页 / 软复位按钮（异步，结果走 toast） |
+| **打印机** | USB 链路全量信息（VID:PID、接口、协议、端点、包长、是否 IPP-over-USB、重枚举次数）、Device ID、序列号；测试页 / 重新连接 USB 按钮（异步；不发送打印机软复位指令） |
 | **网络** | WiFi、SSID、IP、**当前 / 近 1 分钟最差 / 均值信号**、离线时长、断线与重连次数、重试间隔、后备 AP 状态；扫描切换网络 |
 | **系统** | 修改管理员密码、OTA 升级、重启、恢复出厂 |
 | **添加打印机** | Windows / macOS 图文步骤，IP 自动填入 |
@@ -299,7 +299,7 @@ sudo usbip attach -r 192.168.1.50 -b 1-3 # 打印机出现在本地 lsusb
 | `/api/wifi/connect` | POST | 是¹ | `ssid` `password`，立即返回 `{pending:true}`，热点不断 |
 | `/api/wifi/connect-state` | GET | 是¹ | `state`：0 空闲 / 1 连接中 / 2 成功 / 3 失败；`ip` 新地址 |
 | `/api/testpage` | POST | 是² | 提交测试页，**立即返回**，轮询 `/api/status` 的 `ops.testpage` |
-| `/api/printer/reset` | POST | 是² | 同上，结果看 `ops.usbReset` |
+| `/api/printer/reset` | POST | 是² | 请求 Host USB 重新连接（不是打印机软复位），结果看 `ops.usbReset` |
 | `/api/restart` | POST | 是² | 重启 |
 | `/api/factory-reset` | POST | 是¹ | 清除 WiFi + 管理员密码并重启 |
 | `/api/ota` | POST multipart | 是² | 本地 OTA；先传表单字段 `pw`（若配置了 OTA 密码），再传 `firmware` |
@@ -468,10 +468,10 @@ Raw 9100 / 标准 IPP 共用有界 FIFO（最多 4 个等待作业），并通�
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `USB_RECOVER_ENABLED` | `1` | 允许安全的作业边界 SOFT_RESET，不做数据重放 |
+| `USB_RECOVER_ENABLED` | `1` | 仅在打印通道空闲时重连 USB Host，不做数据重放 |
 | `USB_RECOVER_RETRY` | `0` | 不重传不确定的 USB 数据块 |
-| 作业间恢复 | 2次 | 仅允许标准打印类且机型策略许可的复位 |
-| `USB_RECOVER_MAX_WAIT_MS` | `1200` | 自愈各步骤等待上限 |
+| 作业间恢复 | 2次 | Host 端口断开、等待真实回调回收、重新开启并枚举；不发打印机类 SOFT_RESET |
+| `USB_RECOVERY_OFF_MS` / `_DRAIN_MS` / `_ENUM_MS` | 500 / 6000 / 15000 | 最短断开、回收、重新枚举的等待时间（毫秒） |
 | `USB_STALL_MAX_TIMEOUTS` | `3` | 连续几次无回调判定打印机失联 |
 | `USB_STALL_COOLDOWN_MS` | `15000` | 冷却期，期间新作业立刻失败返回，保住网页响应 |
 
@@ -574,7 +574,8 @@ ESP32S3_PrintServer_v2/
 
 | 版本 | 日期 | 要点 |
 |---|---|---|
-| **v2.10.0-dev** | 2026-12-29 | 移动端适配、产品化后台、对象存储签名 OTA；真机验收待完成 |
+| **v2.10.1-dev** | 2026-12-30 | HP 故障时 USB Host 重连、无软复位/失败重放、RAW 收尾修正；真机验证待完成 |
+| v2.10.0-dev | 2026-12-29 | 移动端适配、产品化后台、对象存储签名 OTA；真机验收待完成 |
 | v2.9.8-dev | 2026-12-29 | FIFO、网络代次、回读与安全收尾、故障诊断；真机验收待完成 |
 | v2.9.7 | 2026-11-16 | 修复 issue #1 回归（扫描卡死、热点掉线）、配网改非阻塞、IPP 编码重写、多处并发/内存安全（详见下） |
 | v2.9.6 | 2026-11-15 | 全面审计修复：mDNS 重复注册、改密 CSRF 校验、OTA 密码改走表单字段（详见下） |

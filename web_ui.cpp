@@ -344,6 +344,9 @@ void WebUI::_handleStatus() {
   // 连续无响应时进入快速失败保护（此时网页仍然可用），原因直接告诉用户
   j += "\"stalled\":" + String((_printer.isStalled() || _printer.needsRecovery()) ? "true" : "false") + ",";
   j += "\"recoveryRequired\":" + String(_printer.needsRecovery()?"true":"false") + ",";
+  j += "\"recoveryPhase\":\"" + _jsonEscape(String(_printer.linkRecoveryText())) + "\",";
+  j += "\"recoveryActive\":" + String(recoveryActive(_printer.linkRecoveryState())?"true":"false") + ",";
+  j += "\"recoveryError\":" + String(_printer.linkRecoveryError()) + ",";
   j += "\"bidir\":" + String(_printer.isBidirActive() ? "true" : "false") + ",";
   // 回读通道是否处于"暂停、等重试"状态（v2.6.4 起会定时重试）
   j += "\"bidirStalled\":" + String(_printer.isBidirStalled() ? "true" : "false") + ",";
@@ -502,8 +505,8 @@ void WebUI::_handleRestart() {
 void WebUI::_handlePrinterReset() {
   if (!_requireAuth()) return;
   if (!_allowDuringUpgrade()) return;
-  // 软复位要走控制传输，打印机不应答时能阻塞几十秒 —— 交给打印任务去做，
-  // 网页立刻返回，前端轮询 ops.usbReset 看结果。
+  // 只请求 USB Host 重连，绝不发送打印机类 SOFT_RESET 或打印字节。
+  // 网页立即返回，前端轮询 ops.usbReset 看新枚举结果。
   _printSvr.requestPrinterReset();
   _server.send(200, "application/json; charset=utf-8", "{\"success\":true,\"pending\":true}");
 }
@@ -756,9 +759,9 @@ code{display:inline-block;background:#edf3f7;padding:3px 6px;border-radius:5px;f
         <div class="card">
           <h2>打印测试与恢复</h2>
           <p class="subhead">测试设备与打印机之间的连接。</p>
-          <div class="btns"><button class="btn btn-primary managed idle" id="btn-testpage" onclick="testPage()">打印测试页</button><button class="btn managed idle" id="btn-resetprinter" onclick="prnReset()">软复位打印机</button></div>
+          <div class="btns"><button class="btn btn-primary managed idle" id="btn-testpage" onclick="testPage()">打印测试页</button><button class="btn managed" id="btn-resetprinter" onclick="prnReset()">重新连接 USB</button></div>
           <p class="hint" id="tp-note" hidden>此打印机需要电脑驱动产生打印数据，不支持固件自带测试页。请从电脑打印一页验证连接。</p>
-          <p class="hint" id="op-msg" role="status">恢复操作会在打印通道空闲时执行。如软复位无法恢复，请重新连接 USB 线或重启打印机。</p>
+          <p class="hint" id="op-msg" role="status">恢复操作等当前打印任务结束后重连 USB，不发送软复位或测试页。若仍无法连接，请检查 USB 线和打印机面板。</p>
         </div>
         <div class="card">
           <h2>USB 链路详情</h2>
@@ -772,6 +775,11 @@ code{display:inline-block;background:#edf3f7;padding:3px 6px;border-radius:5px;f
             <div class="row"><span class="k">Bulk OUT</span><span class="v" id="u-epout">—</span></div>
             <div class="row"><span class="k">Bulk IN</span><span class="v" id="u-epin">—</span></div>
             <div class="row"><span class="k">重枚举次数</span><span class="v" id="u-enum">—</span></div>
+            <div class="row"><span class="k">USB 恢复阶段</span><span class="v" id="u-recover-phase">—</span></div>
+            <div class="row"><span class="k">恢复错误码</span><span class="v" id="u-recover-err">—</span></div>
+            <div class="row"><span class="k">待回收传输</span><span class="v" id="u-pending">—</span></div>
+            <div class="btns"><button class="btn btn-sm managed" onclick="downloadDiagnostics()">下载故障诊断</button></div>
+            <p class="hint">故障时先导出诊断，再尝试重连，便于定位；不含打印内容或密码。</p>
             <p class="hint" id="p-raw">—</p>
           </details>
         </div>
@@ -917,7 +925,7 @@ function toast(m,t){var d=document.createElement('div');d.className='tst '+(t||'
   setTimeout(function(){if(d.parentNode)d.parentNode.removeChild(d)},t==='err'?6500:4000)}
 function hint(id,t,tone){var e=$(id);e.className='hint'+(tone?' '+tone:'');e.textContent=t}
 var AUTH={authRequired:true,authenticated:false,needChange:false};
-var activeTab='ov',fresh=false,channelBusy=true,recovery=false,attached=false,testPending=false,resetPending=false,ipAddress='',pollRunning=false,lastAuth=0,actionCount=0;
+var activeTab='ov',fresh=false,channelBusy=true,channelActive=true,recoveryActive=false,recovery=false,attached=false,testPending=false,resetPending=false,ipAddress='',pollRunning=false,lastAuth=0,actionCount=0;
 var localUploading=false,wifiBusy=false,loginBusy=false,otaAction=false,otaKnown=false,otaStatus=null;
 var queueKey=null,lastOps={t:-1,r:-1};
 var titles={ov:'设备概览',pr:'打印管理',net:'网络设置',gd:'添加打印机',sys:'系统维护'};
@@ -941,7 +949,7 @@ function updateControls(){
   });
   $('fw-btn').disabled=$('fw-btn').disabled||recovery;
   $('btn-testpage').disabled=$('btn-testpage').disabled||!attached||recovery||testPending;
-  $('btn-resetprinter').disabled=$('btn-resetprinter').disabled||!attached||resetPending;
+  $('btn-resetprinter').disabled=$('btn-resetprinter').disabled||channelActive||wifiBusy||resetPending||recoveryActive;
   $('ota-check').disabled=locked||(AUTH.authRequired&&AUTH.needChange)||channelBusy||wifiBusy||otaAction||!otaKnown||!otaStatus||!otaStatus.configured;
   $('ota-install').disabled=$('ota-check').disabled||recovery||!otaStatus||!otaStatus.available;
   $('copy-ip').disabled=$('guide-copy').disabled=!fresh||!ipAddress;
@@ -1022,8 +1030,9 @@ function render(d){
   if(!p||!w||!s||!u||!j||!Array.isArray(q.items))throw new Error('invalid status');
   fresh=true;show('linkStale',false);$('live-indicator').className='live-indicator good';val('live-indicator','设备在线');
   var ps=p.state,mdl=p.mdl||'USB 打印机',prText,prClass,detail;
-  recovery=!!p.recoveryRequired;attached=!!u.attached;testPending=!!(d.ops&&d.ops.testpage===1);resetPending=!!(d.ops&&d.ops.usbReset===1);
-  if(recovery||p.stalled){prText='待恢复';prClass='b-red';detail='请检查打印机状态'}
+  recovery=!!p.recoveryRequired;recoveryActive=!!p.recoveryActive;attached=!!u.attached;testPending=!!(d.ops&&d.ops.testpage===1);resetPending=!!(d.ops&&d.ops.usbReset===1);
+  if(recoveryActive){prText='USB 重连中';prClass='b-blue';detail=p.recoveryPhase||'重新枚举打印设备'}
+  else if(recovery||p.stalled){prText='待恢复';prClass='b-red';detail='请检查打印机状态'}
   else if(p.portStatusValid&&p.paperOut){prText='缺纸';prClass='b-red';detail='请添加纸张'}
   else if(p.portStatusValid&&p.error){prText='打印机报错';prClass='b-red';detail='请检查打印机面板'}
   else if(p.portStatusValid&&p.offline){prText='离线';prClass='b-yellow';detail='请确认打印机已就绪'}
@@ -1045,7 +1054,8 @@ function render(d){
   val('metric-queue',q.items.length+' 份');val('metric-queue-detail',j.active||q.owner===1||q.owner===2?'正在处理打印任务':q.owner!==0?'通道占用中':'当前通道空闲');
   var heroTitle='打印连接已就绪',heroDesc='可在同一局域网内添加 '+mdl+'，使用匹配驱动发送打印任务。';
   if(AUTH.needChange&&AUTH.authRequired){heroTitle='请修改管理员密码';heroDesc='设置新密码后即可使用设备全部管理功能。'}
-  else if(recovery||p.stalled){heroTitle='打印机需要恢复';heroDesc='检查打印机面板、USB 数据线和电源。打开打印管理查看状态及恢复操作。'}
+  else if(recoveryActive){heroTitle='正在自动重连 USB';heroDesc=p.recoveryPhase||'正在恢复打印连接，请勿断电。'}
+  else if(recovery||p.stalled){heroTitle='打印机需要恢复';heroDesc='检查打印机面板和 USB 数据线。打开打印管理可手动重新连接 USB。'}
   else if(!w.connected){heroTitle='请连接无线网络';heroDesc='进入网络设置，将设备接入日常使用的 2.4GHz Wi-Fi。'}
   else if(ps===0||ps===1||!p.connected){heroTitle=ps===1?'正在识别打印机':'等待连接打印机';heroDesc=detail+'。完成连接后再添加打印机。'}
   else if(prClass==='b-red'||prClass==='b-yellow'){heroTitle=prText;heroDesc=detail+'，处理后再发送打印任务。'}
@@ -1065,13 +1075,13 @@ function render(d){
   val('u-addr',u.attached?u.devAddr:'—');val('u-iface',u.attached?'#'+u.iface+' ('+u.ifaceClass+'/'+u.subClass+')':'—');
   val('u-proto',u.attached?({1:'单向',2:'双向 (1284)',3:'IEEE 1284.4'}[u.protocol]||'其他 '+u.protocol):'—');
   val('u-epout',u.attached?'0x'+u.epOut+' · '+u.epOutMps+' 字节/包':'—');val('u-epin',u.attached?'0x'+u.epIn+' · '+u.epInMps+' 字节/包':'—');
-  setB('u-ipp',u.attached&&u.ipp?'b-blue':'b-gray',u.attached?(u.ipp?'支持 · '+u.ippIfaces+' 接口':'未检测到'):'—');val('u-enum',u.enumCount);
+  setB('u-ipp',u.attached&&u.ipp?'b-blue':'b-gray',u.attached?(u.ipp?'支持 · '+u.ippIfaces+' 接口':'未检测到'):'—');val('u-enum',u.enumCount);val('u-recover-phase',p.recoveryPhase);val('u-recover-err',p.recoveryError);val('u-pending',d.diagnostics&&d.diagnostics.usbPending);
   setB('j-active',j.active?'b-blue':'b-gray',j.active?'传输中':'空闲');
   val('j-client',j.active?(j.client||'未知'):'—');val('j-recv',j.active?kb(j.bytesReceived):'—');val('j-sent',j.active?kb(j.bytesSent):'—');val('j-ret',j.active?kb(j.bytesReturned):'—');
   val('j-rate',j.active?((j.elapsed>500?(j.bytesReceived/1024/(j.elapsed/1000)).toFixed(1)+' KB/s':'—')+' / '+(j.elapsed/1000).toFixed(1)+' 秒'):'—');
   val('q-owner',['空闲','RAW','IPP','USB/IP 独占','维护'][q.owner]||'未知');
   val('q-finish',d.diagnostics&&d.diagnostics.finish);
-  val('q-count',q.items.length+' / '+q.capacity);channelBusy=q.owner!==0||j.active||q.items.length>0;
+  val('q-count',q.items.length+' / '+q.capacity);channelActive=q.owner!==0||j.active;channelBusy=channelActive||q.items.length>0;
   var key=JSON.stringify(q.items.map(function(e){return [e.id,e.kind,e.peer]}));
   if(queueKey!==key){
     queueKey=key;var list=$('q-items');list.textContent='';
@@ -1104,7 +1114,7 @@ function render(d){
       lastOps.t=d.ops.testpage;
     }
     if(lastOps.r!==d.ops.usbReset){
-      if(d.ops.usbReset===1)hint('op-msg','复位请求已排队，等待设备执行。');
+      if(d.ops.usbReset===1)hint('op-msg','重连 USB 请求已提交，等待设备执行。');
       if(d.ops.usbReset===2||d.ops.usbReset===3){hint('op-msg',d.ops.usbResetMsg,d.ops.usbReset===2?'ok':'err');if(lastOps.r>=0)toast(d.ops.usbResetMsg,d.ops.usbReset===2?'ok':'err')}
       lastOps.r=d.ops.usbReset;
     }
@@ -1202,13 +1212,31 @@ function connectWifi(){
     }poll();
   });
 }
+async function downloadDiagnostics(){
+  try {
+    var a=await api('/api/status'),b=await api('/api/debug');
+    if(a.status===401||b.status===401){needLogin();return}
+    if(!a.ok||!b.ok){toast('无法读取诊断，请检查设备连接','err');return}
+    var d=a.data,debug=b.data;
+    // Exclude document fragments and device/user identifiers not needed for support.
+    if(d.job){delete d.job.headHex;delete d.job.tailHex;delete d.job.client}
+    if(d.printer){delete d.printer.deviceId;delete d.printer.sern}
+    if(d.wifi){delete d.wifi.ssid;delete d.wifi.ip}
+    if(d.queue&&d.queue.items)d.queue.items.forEach(function(x){delete x.peer});
+    var blob=new Blob([JSON.stringify({status:d,debug:debug},null,2)],{type:'application/json'});
+    var link=document.createElement('a');link.href=URL.createObjectURL(blob);
+    link.download='printserver-diagnostics.json';document.body.appendChild(link);link.click();
+    setTimeout(function(){URL.revokeObjectURL(link.href);link.remove()},1000);
+    toast('故障诊断已下载','ok');
+  }catch(e){toast('诊断下载失败，请检查设备连接','err')}
+}
 function command(url,label,wait){
   post(url,'').then(function(d){if(!d.success){toast(d.error,'err');return}toast(label,'ok');if(wait){fresh=false;updateControls();setTimeout(function(){location.reload()},wait)}else runPoll()});
 }
 function restart(){if(confirm('确定重启设备？请确认所有打印任务已结束。'))command('/api/restart','设备正在重启…',11000)}
 function factoryReset(){if(confirm('确认恢复出厂设置？这将清除 Wi-Fi 配置和管理员密码，需重新配网。')&&confirm('再次确认：恢复出厂设置不可撤销。'))command('/api/factory-reset','正在恢复出厂设置…',11000)}
 function testPage(){command('/api/testpage','已提交测试页请求，设备空闲时执行。')}
-function prnReset(){if(confirm('确认提交打印机软复位请求？'))command('/api/printer/reset','已提交复位请求，等待设备执行。')}
+function prnReset(){if(confirm('确认重新连接 USB？不会发送软复位或重打失败作业。'))command('/api/printer/reset','已提交 USB 重连请求，等待设备执行。')}
 function doOta(){
   if(localUploading||remoteBusy())return;var f=$('fw-file').files[0],pw=$('fw-pw').value;
   if(!f||!f.size||!/\.bin$/i.test(f.name)){hint('fw-msg','请选择有效的 .bin 固件文件。','err');return}

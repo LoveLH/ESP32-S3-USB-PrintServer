@@ -1,6 +1,6 @@
 # ESP32-S3 WiFi Print Server
 
-**当前开发分支：v2.10.0-dev（未完成真机验收，不是正式发布版）**
+**当前代码版本：v2.10.0-dev（未完成真机验收，不是正式发布版）**
 
 本次重点：面向普通用户的自适应管理后台，以及基于 HTTPS 对象存储的签名固件升级通道（默认未配置）。保留 v2.9.8-dev 的多客户端 FIFO、通道独占和断线恢复。详见 [验证清单](tests/acceptance.md) 和 [商业化验收清单](tests/commercial-acceptance.md)。
 
@@ -167,13 +167,15 @@ Windows 端口可勾「启用双向支持」，PJL 状态查询、缺纸 / 卡�
 | USB CDC On Boot | **Disabled**（必须，否则 USB Host 不可用） |
 | USB Mode | `USB-OTG (TinyUSB)` |
 | USB DFU / MSC On Boot | Disabled |
-| PSRAM | `OPI PSRAM` |
+| PSRAM | `QSPI PSRAM`（4MB Flash / 2MB PSRAM 参考板；`PSRAM=enabled`） |
 | Flash Size | `4MB` |
 | Partition Scheme | `Minimal SPIFFS (1.9MB APP / 190KB SPIFFS)` —— 必须含 OTA |
 
 ```
 esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PSRAM=enabled,FlashSize=4M,PartitionScheme=min_spiffs
 ```
+
+若采用 OPI PSRAM 模组（例如经核实为 N16R8 的板卡），应选择对应的 `PSRAM=opi`、实际 Flash 容量和合适的双 OTA 分区；需单独编译及真机验证，不能直接视同上面的 4MB/2MB 参考板。
 
 ### 3. 编译
 
